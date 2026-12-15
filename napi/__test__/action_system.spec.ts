@@ -32,6 +32,7 @@ import {
   Outputs,
   payableTradePrices,
   Payment,
+  PendingSpend,
   recommendedFee,
   Relation,
   RequestedPayments,
@@ -1216,19 +1217,46 @@ test("revoke a cat and melt it", (t) => {
 
   issuer.addXch(sim, 0n);
 
+  const melt = [Action.runTail(id, tailSpend, new Delta(0n, 10n))];
+
+  // The TAIL isn't run by the revocation spend, since Bob could spend his coin instead and consume the TAIL's
+  // message without running it. It's run by a child of the revoked coin, which the issuer controls with both paths.
+  const preview = new Spends(clvm, issuer.puzzleHash);
+  preview.addCatForRevocation(cat);
+  for (const coin of issuer.fetchXch(sim)) {
+    preview.addXch(coin);
+  }
+
+  const runsTail = (spend: PendingSpend) =>
+    spend.conditions().some((condition) => condition.parseRunCatTail());
+
+  const pendingCats = preview
+    .prepare(preview.apply(melt))
+    .pendingSpends()
+    .filter((spend) => spend.asCat());
+  t.is(pendingCats.length, 2);
+
+  const revocation = pendingCats.find((spend) => spend.isRevocation())!;
+  t.true(revocation.coin().coinId().equals(cat.coin.coinId()));
+  t.false(runsTail(revocation));
+
+  const child = pendingCats.find((spend) => !spend.isRevocation())!;
+  t.true(runsTail(child));
+  t.true(child.coin().parentCoinInfo.equals(cat.coin.coinId()));
+  t.true(child.p2PuzzleHash().equals(issuer.puzzleHash));
+  t.true(
+    Buffer.from(child.asCat()!.info.hiddenPuzzleHash!).equals(
+      issuer.puzzleHash,
+    ),
+  );
+
   const spends = new Spends(clvm, issuer.puzzleHash);
   spends.addCatForRevocation(cat);
   for (const coin of issuer.fetchXch(sim)) {
     spends.addXch(coin);
   }
 
-  issuer.finish(
-    sim,
-    clvm,
-    spends,
-    [Action.runTail(id, tailSpend, new Delta(0n, 10n))],
-    Relation.AssertConcurrent,
-  );
+  issuer.finish(sim, clvm, spends, melt, Relation.AssertConcurrent);
 
   t.is(issuer.balance(sim, Id.xch()), 10n);
   t.is(bob.hintedCats(sim).length, 0);
@@ -1314,6 +1342,81 @@ test("unplaced conditions are returned instead of an intermediate coin", (t) => 
   sim.spendCoins(clvm.coinSpends(), [alice.pair.sk]);
 
   t.is(alice.balance(sim, Id.xch()), 14n);
+});
+
+test("transaction conditions are returned even when a spend could emit them", (t) => {
+  const sim = new Simulator();
+  const clvm = new Clvm();
+
+  const alice = new Wallet(13n);
+  alice.addXch(sim, 5n);
+  alice.addXch(sim, 7n);
+  const [coin, externalCoin] = alice.fetchXch(sim);
+
+  const settlement = sim.newCoin(settlementPuzzleHash, 10n);
+
+  const spends = new Spends(clvm, alice.puzzleHash);
+  spends.addXch(settlement);
+  spends.addXch(coin);
+  spends.addRequiredCondition(clvm.assertConcurrentSpend(settlement.coinId()));
+  spends.addOptionalCondition(clvm.assertHeightRelative(0));
+  spends.returnTransactionConditions();
+
+  const deltas = spends.apply([Action.fee(1n)]);
+  const finished = spends.prepare(deltas);
+
+  // The payment assertion, the optional condition and the fee are returned
+  const unplaced = finished.unplacedConditions();
+  t.is(unplaced.length, 3);
+  t.truthy(
+    unplaced.some((condition) => condition.parseAssertPuzzleAnnouncement()),
+  );
+  t.truthy(unplaced.some((condition) => condition.parseAssertHeightRelative()));
+  t.is(
+    unplaced.find((condition) => condition.parseReserveFee())?.parseReserveFee()
+      ?.amount,
+    1n,
+  );
+
+  // The required condition stays on the coin spend
+  const pending = finished.pendingSpends();
+  t.is(pending.length, 1);
+  const conditions = pending[0].conditions();
+  t.truthy(
+    conditions.some((condition) => condition.parseAssertConcurrentSpend()),
+  );
+  t.falsy(conditions.some((condition) => condition.parseReserveFee()));
+  t.falsy(
+    conditions.some((condition) => condition.parseAssertPuzzleAnnouncement()),
+  );
+
+  for (const spend of pending) {
+    finished.insert(
+      spend.coin().coinId(),
+      clvm.standardSpend(
+        alice.pair.pk,
+        clvm.delegatedSpend(spend.conditions()),
+      ),
+    );
+  }
+
+  finished.spend();
+
+  // Another spend emits the returned conditions
+  clvm.spendCoin(
+    externalCoin,
+    clvm.standardSpend(
+      alice.pair.pk,
+      clvm.delegatedSpend([
+        ...unplaced,
+        clvm.createCoin(alice.puzzleHash, externalCoin.amount, null),
+      ]),
+    ),
+  );
+
+  sim.spendCoins(clvm.coinSpends(), [alice.pair.sk]);
+
+  t.is(alice.balance(sim, Id.xch()), 21n);
 });
 
 // A mainnet height before the 3.0 hard fork.

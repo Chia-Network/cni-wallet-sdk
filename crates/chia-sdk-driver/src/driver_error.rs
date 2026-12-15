@@ -541,6 +541,21 @@ pub enum DriverError {
     #[error("nested clawbacks are not allowed")]
     NestedClawback,
 
+    /// When clear signing, the maker path of a revealed partial offer is itself a revealed clawback or partial offer,
+    /// which isn't supported.
+    #[error("a partial offer's maker path can't be a clawback or another partial offer")]
+    NestedPartialOffer,
+
+    /// When clear signing, a coin with the p2 puzzle hash of a revealed partial offer doesn't have the full puzzle hash
+    /// that its terms produce for the offered asset, so the terms don't describe the coin.
+    #[error("partial offer terms don't match the coin's puzzle hash")]
+    WrongPartialOfferPuzzleHash,
+
+    /// When clear signing, the vault creates a revealed partial offer whose maker isn't one of the vault's known p2
+    /// puzzle hashes, so the requested asset would be paid to someone else.
+    #[error("partial offer maker isn't one of the vault's p2 puzzle hashes")]
+    WrongPartialOfferMaker,
+
     /// A coin spend has a custody puzzle that clear signing doesn't recognize, but the vault sent
     /// it a message.
     #[error("linked spend has unknown custody puzzle but was sent a message")]
@@ -598,6 +613,18 @@ pub enum DriverError {
         "p2 conditions or singleton spend is missing AssertMyCoinId condition to prevent swapping the spend path"
     )]
     MissingP2ConditionsOrSingletonAssertion,
+
+    /// The conditions hash (of the list, not quoted) revealed for a p2 conditions or singleton puzzle doesn't match its
+    /// fixed path in any version.
+    #[error("conditions hash does not match the p2 conditions or singleton fixed path")]
+    WrongP2ConditionsOrSingletonFixedPath,
+
+    /// A p2 conditions or singleton spend isn't bound to the vault's message, because its fixed path wasn't revealed
+    /// as the fixed puzzle member version, and the clear signing options don't allow such spends.
+    #[error(
+        "p2 conditions or singleton spend is not bound to the vault's message, since its fixed path wasn't revealed as the fixed puzzle member version"
+    )]
+    UnboundP2ConditionsOrSingletonSpend,
 
     /// A stream payment time is before the last payment time, or the stream has already ended.
     #[error("stream payment time is before the last payment time, or the stream has already ended")]

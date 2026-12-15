@@ -1,15 +1,18 @@
 use chia_protocol::Bytes32;
 use chia_sdk_types::{
-    Condition,
-    puzzles::{DelegatedPuzzleFeederSolution, OneOfNSolution, SingletonMemberSolution},
+    Condition, MerkleTree,
+    puzzles::{
+        DelegatedPuzzleFeederSolution, OneOfNSolution, P2OneOfManySolution, SingletonMemberSolution,
+    },
 };
 use clvm_traits::{FromClvm, match_quote};
+use clvm_utils::tree_hash;
 use clvmr::{Allocator, NodePtr};
 
 use crate::{
     AugmentedConditionLayer, ClawbackV2, DelegatedPuzzleFeederLayer, DriverError,
-    IndexWrapperLayer, Layer, P2OneOfManyLayer, Puzzle, RevealedP2Puzzle, Reveals,
-    SingletonMemberLayer, Spend, parse_delegated_spend,
+    IndexWrapperLayer, Layer, P2ConditionsOrSingletonVersion, P2OneOfManyLayer, Puzzle,
+    RevealedP2Puzzle, Reveals, SingletonMemberLayer, Spend, parse_delegated_spend,
 };
 
 /// The custody of a coin's p2 puzzle, as parsed by [`parse_inner_spend`].
@@ -58,7 +61,8 @@ pub enum CustodyInfo {
     DelegatedConditions(Vec<Condition>),
     /// A revealed [`P2ConditionsOrSingleton`](crate::P2ConditionsOrSingleton), spent with the singleton path and a
     /// delegated puzzle of quoted conditions. The vault must send the coin a message with the delegated puzzle's
-    /// hash.
+    /// hash, but the spend is only bound to it if
+    /// [`is_message_bound`](P2ConditionsOrSingletonInfo::is_message_bound).
     P2ConditionsOrSingleton(P2ConditionsOrSingletonInfo),
 }
 
@@ -78,6 +82,27 @@ impl CustodyInfo {
             self,
             Self::P2Singleton(_) | Self::P2ConditionsOrSingleton(_)
         )
+    }
+
+    /// Whether the vault's message can only be received by this p2 puzzle's spend path, so that the conditions it
+    /// commits to are guaranteed to be output if the transaction is valid. This is false for a spend that doesn't
+    /// receive a message, and for a [`P2ConditionsOrSingleton`](Self::P2ConditionsOrSingleton) spend that isn't
+    /// [`is_message_bound`](P2ConditionsOrSingletonInfo::is_message_bound).
+    ///
+    /// This only covers the p2 puzzle. If the coin is locked in a clawback, another path of the clawback could still
+    /// receive the message, which [`parse_vault_transaction`](crate::parse_vault_transaction) checks separately.
+    pub fn is_message_bound(&self) -> bool {
+        match self {
+            Self::P2Singleton(_) => true,
+            Self::P2ConditionsOrSingleton(info) => info.is_message_bound(),
+            Self::DelegatedConditions(_) => false,
+        }
+    }
+
+    /// Whether the spend receives a vault message without being bound to it, so that its conditions and children
+    /// aren't guaranteed. See [`P2ConditionsOrSingletonInfo::is_message_bound`].
+    pub fn is_unbound(&self) -> bool {
+        self.receives_message() && !self.is_message_bound()
     }
 }
 
@@ -105,6 +130,24 @@ pub struct P2ConditionsOrSingletonInfo {
     pub conditions: Vec<Condition>,
     /// The puzzle hash of the p2 puzzle.
     pub p2_puzzle_hash: Bytes32,
+    /// The version of the fixed path, if it was revealed with
+    /// [`Reveals::reveal_p2_conditions_or_singleton_fixed_path`].
+    pub fixed_path_version: Option<P2ConditionsOrSingletonVersion>,
+}
+
+impl P2ConditionsOrSingletonInfo {
+    /// Whether the vault's message can only be received by this spend path, which is the case if the fixed path was
+    /// revealed as the [`FixedPuzzleMember`](P2ConditionsOrSingletonVersion::FixedPuzzleMember) version, with the
+    /// conditions it quotes. That fixed path can only output those conditions, which can't receive the message, since
+    /// the message commits to the coin id (with `ASSERT_MY_COIN_ID`) and therefore to the fixed path.
+    ///
+    /// Otherwise, the fixed path could receive the message while outputting other conditions. A
+    /// [`Legacy`](P2ConditionsOrSingletonVersion::Legacy) fixed path runs a delegated puzzle that anyone can choose, and
+    /// a fixed path that wasn't revealed could be any puzzle. Then the conditions of this spend aren't guaranteed, so
+    /// nothing they assert, reserve, or create can be relied on.
+    pub fn is_message_bound(&self) -> bool {
+        self.fixed_path_version == Some(P2ConditionsOrSingletonVersion::FixedPuzzleMember)
+    }
 }
 
 type P2SingletonLayers = IndexWrapperLayer<usize, DelegatedPuzzleFeederLayer<SingletonMemberLayer>>;
@@ -112,11 +155,13 @@ type P2SingletonLayers = IndexWrapperLayer<usize, DelegatedPuzzleFeederLayer<Sin
 /// Parses the p2 puzzle and solution of a coin into its [`InnerSpend`].
 ///
 /// [`P2Singleton`](crate::P2Singleton) puzzles are recognized directly. Clawbacks and
-/// [`P2ConditionsOrSingleton`](crate::P2ConditionsOrSingleton) puzzles are only recognized if they've been revealed
-/// in the [`Reveals`], and the custody inside a clawback is parsed as well (returning
-/// [`DriverError::NestedClawback`] for a clawback inside another). Any other puzzle that is a quoted list of
-/// conditions is [`CustodyInfo::DelegatedConditions`] (or [`DriverError::InvalidDelegatedSpendFormat`] if its
-/// conditions can't be clear signed), and anything else has no custody.
+/// [`P2ConditionsOrSingleton`](crate::P2ConditionsOrSingleton) puzzles (and partial offers, with the `chip-0052`
+/// feature) are only recognized if they've been revealed in the [`Reveals`], and the custody inside a clawback is
+/// parsed as well (returning [`DriverError::NestedClawback`] for a clawback inside another). So is the custody of a
+/// partial offer's maker path, if it receives a message from the vault, while its fill path has no custody. Any other
+/// puzzle that is a quoted list of conditions is [`CustodyInfo::DelegatedConditions`] (or
+/// [`DriverError::InvalidDelegatedSpendFormat`] if its conditions can't be clear signed), and anything else has no
+/// custody.
 pub fn parse_inner_spend(
     reveals: &Reveals,
     allocator: &Allocator,
@@ -143,32 +188,8 @@ pub fn parse_inner_spend(
         match p2_puzzle {
             RevealedP2Puzzle::Clawback(clawback) => {
                 let solution = P2OneOfManyLayer::parse_solution(allocator, solution)?;
-                let merkle_tree = clawback.merkle_tree();
-
-                let mut spent_leaf = None;
-
-                for leaf in merkle_tree.leaves() {
-                    let proof = merkle_tree
-                        .proof(leaf)
-                        .expect("merkle tree proof should exist");
-
-                    if solution.merkle_proof == proof {
-                        spent_leaf = Some(leaf);
-                        break;
-                    }
-                }
-
-                let Some(spent_leaf) = spent_leaf else {
-                    return Err(DriverError::InvalidMerkleProof);
-                };
-
+                let spent_leaf = spent_leaf(allocator, &clawback.merkle_tree(), &solution)?;
                 let solution_puzzle = Puzzle::parse(allocator, solution.puzzle);
-
-                // The merkle proof doesn't commit to the revealed puzzle, so it must be checked against the leaf.
-                // Otherwise, the revealed puzzle could differ from what's actually spent.
-                if Bytes32::from(solution_puzzle.curried_puzzle_hash()) != spent_leaf {
-                    return Err(DriverError::InvalidMerkleProof);
-                }
 
                 let path = if spent_leaf == clawback.sender_path_hash() {
                     ClawbackPath::Sender
@@ -215,7 +236,10 @@ pub fn parse_inner_spend(
 
                 Ok(result)
             }
-            RevealedP2Puzzle::P2ConditionsOrSingleton(info) => {
+            RevealedP2Puzzle::P2ConditionsOrSingleton {
+                p2,
+                fixed_path_version,
+            } => {
                 let solution = DelegatedPuzzleFeederSolution::<
                     NodePtr,
                     NodePtr,
@@ -230,13 +254,18 @@ pub fn parse_inner_spend(
                     clawback: None,
                     custody: Some(CustodyInfo::P2ConditionsOrSingleton(
                         P2ConditionsOrSingletonInfo {
-                            launcher_id: info.launcher_id,
-                            nonce: info.nonce,
+                            launcher_id: p2.launcher_id,
+                            nonce: p2.nonce,
                             conditions,
                             p2_puzzle_hash,
+                            fixed_path_version: *fixed_path_version,
                         },
                     )),
                 })
+            }
+            #[cfg(feature = "chip-0052")]
+            RevealedP2Puzzle::PartialOffer(info) => {
+                super::partial_offer::parse_partial_offer_spend(reveals, allocator, info, solution)
             }
         }
     } else if <match_quote!(NodePtr)>::from_clvm(allocator, puzzle.ptr()).is_ok() {
@@ -254,4 +283,25 @@ pub fn parse_inner_spend(
             custody: None,
         })
     }
+}
+
+/// The leaf of the merkle tree that a [`P2OneOfManyLayer`] spend uses, as identified by its merkle proof. The revealed
+/// puzzle must also hash to the leaf, since the merkle proof doesn't commit to it. Otherwise, the revealed puzzle
+/// could differ from what's actually spent. Either mismatch returns [`DriverError::InvalidMerkleProof`].
+pub(super) fn spent_leaf(
+    allocator: &Allocator,
+    merkle_tree: &MerkleTree,
+    solution: &P2OneOfManySolution<NodePtr, NodePtr>,
+) -> Result<Bytes32, DriverError> {
+    let leaf = merkle_tree
+        .leaves()
+        .into_iter()
+        .find(|&leaf| merkle_tree.proof(leaf).as_ref() == Some(&solution.merkle_proof))
+        .ok_or(DriverError::InvalidMerkleProof)?;
+
+    if Bytes32::from(tree_hash(allocator, solution.puzzle)) != leaf {
+        return Err(DriverError::InvalidMerkleProof);
+    }
+
+    Ok(leaf)
 }
