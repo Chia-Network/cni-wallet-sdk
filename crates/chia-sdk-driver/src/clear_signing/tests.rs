@@ -12,7 +12,7 @@ use chia_puzzles::{
 use chia_sdk_test::Simulator;
 use chia_sdk_types::{
     Condition, Conditions, MessageFlags, MessageSide, Mod, announcement_id,
-    conditions::TradePrice,
+    conditions::{ReceiveMessage, TradePrice},
     puzzles::{
         EverythingWithSingletonTailArgs, EverythingWithSingletonTailSolution, P2OneOfManySolution,
         RevocationArgs, SettlementPayment,
@@ -20,36 +20,37 @@ use chia_sdk_types::{
     tree_hash_notarized_payment,
 };
 use clvm_traits::{clvm_list, clvm_quote};
-use clvm_utils::{ToTreeHash, tree_hash};
+use clvm_utils::{ToTreeHash, TreeHash, tree_hash};
 use clvmr::NodePtr;
 use rstest::rstest;
 
 use crate::{
     Action, AssetFlow, BURN_PUZZLE_HASH, BagAsset, BagCoin, BagFormat, BagPayment, Bulletin,
     BulletinMessage, Cat, CatInfo, CatSpend, ClawbackInfo, ClawbackPath, ClawbackV2,
-    ClearSigningAsset, CustodyInfo, Delta, Deltas, DriverError, DropCoin, FeeAction, HashedPtr, Id,
-    IssuanceKind, Layer, LinkedOffer, Nft, NftInfo, OfferPreSplitInfo, OptionInfo,
-    P2ConditionsOrSingleton, P2ConditionsOrSingletonVersion, ParsedAsset, ParsedBagPayment,
-    ParsedChild, Puzzle, Reveals, SecureTheBag, SecureTheBagInfo, SingleCatSpend, Spend,
-    SpendContext, SpendKind, Spends, TestP2Puzzle, TestVault, TransactionData, TransferNftById,
-    TransferType, VaultOutput, VaultTransaction, get_extra_delta_message, iter_final_children,
-    parse_vault_transaction,
+    ClearSigningAsset, ClearSigningOptions, CustodyInfo, Delta, Deltas, DriverError, DropCoin,
+    FeeAction, HashedPtr, Id, IssuanceKind, Layer, LinkedOffer, Nft, NftInfo, OfferPreSplitInfo,
+    OptionInfo, P2ConditionsOrSingleton, P2ConditionsOrSingletonVersion, ParsedAsset,
+    ParsedBagPayment, ParsedChild, Puzzle, RevealedP2Puzzle, Reveals, SecureTheBag,
+    SecureTheBagInfo, SingleCatSpend, Spend, SpendContext, SpendKind, Spends, TestP2Puzzle,
+    TestVault, TransactionData, TransferNftById, TransferType, VaultOutput, VaultTransaction,
+    get_extra_delta_message, iter_final_children, parse_delegated_spend, parse_vault_transaction,
+    parse_vault_transaction_with_options,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AssetKind {
+pub(super) enum AssetKind {
     Xch,
     Cat,
     RevocableCat,
 }
 
-struct IssuedAsset {
-    id: Id,
-    asset_id: Option<Bytes32>,
-    hidden_puzzle_hash: Option<Bytes32>,
+pub(super) struct IssuedAsset {
+    pub(super) id: Id,
+    pub(super) asset_id: Option<Bytes32>,
+    pub(super) hidden_puzzle_hash: Option<Bytes32>,
 }
 
-fn issue_asset(
+pub(super) fn issue_asset(
     sim: &mut Simulator,
     ctx: &mut SpendContext,
     alice: &TestVault,
@@ -143,18 +144,18 @@ fn unwrap_nft(asset: &ParsedAsset) -> &Nft {
     nft
 }
 
-fn asset_flow(flows: &[AssetFlow], asset: ClearSigningAsset) -> Option<&AssetFlow> {
+pub(super) fn asset_flow(flows: &[AssetFlow], asset: ClearSigningAsset) -> Option<&AssetFlow> {
     flows.iter().find(|flow| flow.asset == asset)
 }
 
-fn xch_asset_flow(flows: &[AssetFlow]) -> &AssetFlow {
+pub(super) fn xch_asset_flow(flows: &[AssetFlow]) -> &AssetFlow {
     flows
         .iter()
         .find(|flow| matches!(flow.asset, ClearSigningAsset::Xch))
         .unwrap()
 }
 
-fn cat_asset_flow(flows: &[AssetFlow]) -> &AssetFlow {
+pub(super) fn cat_asset_flow(flows: &[AssetFlow]) -> &AssetFlow {
     flows
         .iter()
         .find(|flow| matches!(flow.asset, ClearSigningAsset::Cat { .. }))
@@ -2654,11 +2655,11 @@ fn test_clear_signing_receiver_path_without_message(
 
     let mut result =
         alice.partial_custom_spend(&mut sim, &mut ctx, &actions, spends, vault_conditions)?;
+    let vault_spend_bundle = result.spend_bundle.clone();
 
     let spend = clawback.receiver_spend(&mut ctx, Spend::new(receiver_puzzle, NodePtr::NIL))?;
     ctx.spend(clawback_coin, spend)?;
     result.spend_bundle.coin_spends.extend(ctx.take());
-    sim.new_transaction(result.spend_bundle.clone())?;
 
     let mut reveals = Reveals::from_coin_spends(&mut ctx, &result.spend_bundle.coin_spends)?;
     reveals.reveal_clawback(clawback);
@@ -2669,13 +2670,36 @@ fn test_clear_signing_receiver_path_without_message(
         result.delegated_spend,
     )?;
 
-    let shown = tx
-        .spends
-        .iter()
-        .any(|spend| spend.asset.coin() == clawback_coin);
+    // Before the clawback expires, the receiver path could be replaced with the sender path. After it expires, it
+    // could be replaced with the push-through path. So the receiver's children aren't shown, even once the vault
+    // asserts that the clawback has expired.
+    assert!(
+        tx.spends
+            .iter()
+            .all(|spend| spend.asset.coin() != clawback_coin)
+    );
+    assert!(tx.spends.iter().all(|spend| {
+        spend
+            .children
+            .iter()
+            .all(|child| child.asset.coin().puzzle_hash != bob.p2_puzzle_hash)
+    }));
 
-    // Unless the vault asserts that the clawback has expired, the receiver path could be replaced with the sender path.
-    assert_eq!(shown, earliest_time == Some(clawback.seconds));
+    // Anyone can push the clawback through instead, which still satisfies the vault's assertion, but only creates a
+    // coin with the receiver's puzzle hash. Bob's coin isn't created in this transaction.
+    let bob_coins = sim.unspent_coins(bob.p2_puzzle_hash, false);
+
+    let mut push_through_bundle = vault_spend_bundle;
+    clawback.push_through_coin_spend(&mut ctx, clawback_coin)?;
+    push_through_bundle.coin_spends.extend(ctx.take());
+    sim.new_transaction(push_through_bundle)?;
+
+    assert_eq!(sim.unspent_coins(bob.p2_puzzle_hash, false), bob_coins);
+    assert_eq!(
+        sim.unspent_coins(clawback.receiver_puzzle_hash, false)
+            .len(),
+        1
+    );
 
     Ok(())
 }
@@ -3180,6 +3204,209 @@ fn test_clear_signing_transfer_type(
     Ok(())
 }
 
+/// Issues a revocable CAT with the hidden puzzle hash to the vault.
+pub(super) fn issue_revocable_cat(
+    sim: &mut Simulator,
+    ctx: &mut SpendContext,
+    alice: &TestVault,
+    hidden_puzzle_hash: Bytes32,
+    amount: u64,
+) -> Result<Cat> {
+    let tail_puzzle = ctx.curry(EverythingWithSingletonTailArgs::new(
+        alice.info.launcher_id,
+        Bytes::default(),
+    ))?;
+    let tail_solution = ctx.alloc(&EverythingWithSingletonTailSolution::new(
+        alice.info.custody_hash.into(),
+    ))?;
+
+    let result = alice.spend(
+        sim,
+        ctx,
+        &[Action::issue_cat(
+            Spend::new(tail_puzzle, tail_solution),
+            Some(hidden_puzzle_hash),
+            amount,
+        )],
+    )?;
+
+    Ok(result.outputs.cats[0][0])
+}
+
+/// A revocable CAT can be spent with its p2 puzzle or with the issuer's hidden puzzle, and either one can receive the
+/// vault's message, since it's sent to the coin rather than to a path. So whichever path is revealed, the other path
+/// could consume the message while outputting other conditions, and nothing the revealed conditions assert or reserve
+/// can vouch for the rest of the transaction.
+#[rstest]
+#[case::issuer_revokes_instead(false)]
+#[case::owner_spends_instead(true)]
+fn test_clear_signing_revocable_cat_conditions_arent_trusted(#[case] revoke: bool) -> Result<()> {
+    let mut sim = Simulator::new();
+    let mut ctx = SpendContext::new();
+
+    let alice = TestVault::mint(&mut sim, &mut ctx, 1)?;
+
+    // A puzzle that outputs its solution, which stands in for whoever controls the other path.
+    let other_puzzle = ctx.alloc(&1)?;
+    let other_puzzle_hash: Bytes32 = ctx.tree_hash(other_puzzle).into();
+
+    let cat = if revoke {
+        // The vault is the issuer, and revokes a coin that someone else owns.
+        let cat = issue_revocable_cat(&mut sim, &mut ctx, &alice, alice.p2_puzzle_hash, 1)?;
+        let actions = [Action::send(
+            Id::Existing(cat.info.asset_id),
+            other_puzzle_hash,
+            1,
+            Memos::None,
+        )];
+        let mut spends = Spends::new(alice.p2_puzzle_hash);
+        spends.add(cat);
+        let result = alice.custom_spend(&mut sim, &mut ctx, &actions, spends, Conditions::new())?;
+        result.outputs.cats[0][0]
+    } else {
+        // Someone else is the issuer, and the vault owns the coin.
+        issue_revocable_cat(&mut sim, &mut ctx, &alice, other_puzzle_hash, 1)?
+    };
+
+    let id = Id::Existing(cat.info.asset_id);
+    let actions = [Action::send(id, alice.p2_puzzle_hash, 1, Memos::None)];
+
+    let mut spends = Spends::new(alice.p2_puzzle_hash);
+
+    if revoke {
+        spends.add_for_revocation(cat)?;
+    } else {
+        spends.add(cat);
+    }
+
+    // The revealed path reserves a fee, which the other path doesn't have to.
+    let SpendKind::Conditions(spend) = &mut spends.cats[&id].items[0].kind else {
+        unreachable!("the CAT is spent with conditions");
+    };
+    spend.add_conditions(Conditions::new().reserve_fee(1));
+
+    let result =
+        alice.partial_custom_spend(&mut sim, &mut ctx, &actions, spends, Conditions::new())?;
+
+    let reveals = Reveals::from_coin_spends(&mut ctx, &result.spend_bundle.coin_spends)?;
+    let tx = parse_vault_transaction(
+        reveals,
+        &mut ctx,
+        alice.info.launcher_id,
+        result.delegated_spend,
+    )?;
+
+    // The spend is still shown, but its fee isn't trusted.
+    let spend = tx
+        .spends
+        .iter()
+        .find(|spend| spend.asset.coin() == cat.coin)
+        .expect("the CAT spend is verified");
+    assert_eq!(spend.revoked, revoke);
+    assert_eq!(tx.reserved_fee, 0);
+
+    // The other path receives the vault's message instead, and outputs other conditions.
+    let messages: Vec<Bytes> = parse_delegated_spend(&ctx, result.delegated_spend)?
+        .into_iter()
+        .filter_map(|condition| match condition {
+            Condition::SendMessage(message) => Some(message.message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages.len(), 1);
+
+    let mode = MessageFlags::PUZZLE.encode(MessageSide::Sender)
+        | MessageFlags::COIN.encode(MessageSide::Receiver);
+    let sender_puzzle_hash = ctx.alloc(&result.vault_spend.coin.puzzle_hash)?;
+    let mut conditions = Conditions::new().create_coin(Bytes32::new([1; 32]), 1, Memos::None);
+    conditions.push(ReceiveMessage::new(
+        mode,
+        messages[0].clone(),
+        vec![sender_puzzle_hash],
+    ));
+    let solution = ctx.alloc(&conditions)?;
+    let other_spend = Spend::new(other_puzzle, solution);
+
+    Cat::spend_all(
+        &mut ctx,
+        &[if revoke {
+            CatSpend::new(cat, other_spend)
+        } else {
+            CatSpend::revoke(cat, other_spend)
+        }],
+    )?;
+
+    let coin_spends = result
+        .spend_bundle
+        .coin_spends
+        .into_iter()
+        .filter(|coin_spend| coin_spend.coin != cat.coin)
+        .chain(ctx.take())
+        .collect();
+    sim.new_transaction(SpendBundle::new(coin_spends, result.signature))?;
+
+    Ok(())
+}
+
+/// The time bounds that decide whether a clawback can be trusted can't come from a revocable CAT's spend, since the
+/// issuer could revoke the coin instead, which consumes the vault's message without asserting them. Unless the vault is
+/// the issuer as well as the holder, since then both of the coin's paths only output what the vault's message commits
+/// to.
+#[rstest]
+#[case::other_issuer(false)]
+#[case::vault_issuer(true)]
+fn test_clear_signing_revocable_cat_asserts_expiry(#[case] vault_issuer: bool) -> Result<()> {
+    let mut sim = Simulator::new();
+    let mut ctx = SpendContext::new();
+
+    let (alice, clawback, clawback_coin) = push_through_setup(&mut sim, &mut ctx)?;
+    let hidden_puzzle_hash = if vault_issuer {
+        alice.p2_puzzle_hash
+    } else {
+        Bytes32::default()
+    };
+    let cat = issue_revocable_cat(&mut sim, &mut ctx, &alice, hidden_puzzle_hash, 1)?;
+
+    let id = Id::Existing(cat.info.asset_id);
+    let actions = [Action::send(id, alice.p2_puzzle_hash, 1, Memos::None)];
+
+    let mut spends = Spends::new(alice.p2_puzzle_hash);
+    spends.add(cat);
+
+    // Only the revocable CAT's spend asserts that the clawback has expired.
+    let SpendKind::Conditions(spend) = &mut spends.cats[&id].items[0].kind else {
+        unreachable!("the CAT is spent with conditions");
+    };
+    spend.add_conditions(Conditions::new().assert_seconds_absolute(clawback.seconds));
+
+    let vault_conditions = Conditions::new().assert_concurrent_spend(clawback_coin.coin_id());
+
+    let mut result =
+        alice.partial_custom_spend(&mut sim, &mut ctx, &actions, spends, vault_conditions)?;
+
+    clawback.push_through_coin_spend(&mut ctx, clawback_coin)?;
+    result.spend_bundle.coin_spends.extend(ctx.take());
+
+    let mut reveals = Reveals::from_coin_spends(&mut ctx, &result.spend_bundle.coin_spends)?;
+    reveals.reveal_clawback(clawback);
+    let tx = parse_vault_transaction(
+        reveals,
+        &mut ctx,
+        alice.info.launcher_id,
+        result.delegated_spend,
+    )?;
+
+    assert!(tx.spends.iter().any(|spend| spend.asset.coin() == cat.coin));
+    assert_eq!(
+        tx.spends
+            .iter()
+            .any(|spend| spend.asset.coin() == clawback_coin),
+        vault_issuer
+    );
+
+    Ok(())
+}
+
 #[test]
 fn test_clear_signing_revocable_cat_child_uses_unwrapped_p2_puzzle_hash() -> Result<()> {
     let mut sim = Simulator::new();
@@ -3460,28 +3687,75 @@ fn test_clear_signing_spend_p2_conditions_or_singleton_fixed(
     Ok(())
 }
 
-#[rstest]
-fn test_clear_signing_spend_p2_conditions_or_singleton_vault(
-    #[values(
-        P2ConditionsOrSingletonVersion::Legacy,
-        P2ConditionsOrSingletonVersion::FixedPuzzleMember
-    )]
+/// How a [`P2ConditionsOrSingleton`] is revealed to clear signing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum P2ConditionsOrSingletonReveal {
+    /// Only the puzzle, whose fixed path is an unknown hash.
+    Puzzle,
+    /// The puzzle along with the conditions hash of its fixed path.
+    FixedPath,
+}
+
+impl P2ConditionsOrSingletonReveal {
+    pub(super) fn reveal(
+        self,
+        reveals: &mut Reveals,
+        p2: P2ConditionsOrSingleton,
+        conditions_hash: Bytes32,
+    ) -> Result<()> {
+        match self {
+            Self::Puzzle => reveals.reveal_p2_conditions_or_singleton(p2),
+            Self::FixedPath => {
+                reveals.reveal_p2_conditions_or_singleton_fixed_path(p2, conditions_hash)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Only a revealed fixed puzzle member fixed path can't receive the vault's message instead.
+    pub(super) fn is_message_bound(self, version: P2ConditionsOrSingletonVersion) -> bool {
+        self == Self::FixedPath && version == P2ConditionsOrSingletonVersion::FixedPuzzleMember
+    }
+}
+
+/// Sends the asset to a new [`P2ConditionsOrSingleton`] of the vault, whose fixed path pays it to the settlement
+/// puzzle, and returns it with the tree hash of its fixed conditions. The vault can then spend it with its singleton
+/// path.
+fn send_to_p2_conditions_or_singleton(
+    sim: &mut Simulator,
+    ctx: &mut SpendContext,
+    alice: &mut TestVault,
+    id: Id,
+    amount: u64,
     version: P2ConditionsOrSingletonVersion,
-) -> Result<()> {
-    let mut sim = Simulator::new();
-    let mut ctx = SpendContext::new();
+) -> Result<(P2ConditionsOrSingleton, Bytes32)> {
+    let mut spends = Spends::new(alice.p2_puzzle_hash);
+    let deltas = Deltas::from_actions(&[Action::send(id, Bytes32::default(), amount, Memos::None)]);
+    alice.select_coins(sim, &mut spends, &deltas)?;
+    send_to_p2_conditions_or_singleton_with(sim, ctx, alice, id, amount, version, spends)
+}
 
-    let mut alice = TestVault::mint(&mut sim, &mut ctx, 1000)?;
-
-    let conditions = Conditions::new()
-        .create_coin(SETTLEMENT_PAYMENT_HASH.into(), 750, Memos::None)
-        .reserve_fee(250);
+/// Like [`send_to_p2_conditions_or_singleton`], but spends the given coins.
+fn send_to_p2_conditions_or_singleton_with(
+    sim: &mut Simulator,
+    ctx: &mut SpendContext,
+    alice: &mut TestVault,
+    id: Id,
+    amount: u64,
+    version: P2ConditionsOrSingletonVersion,
+    spends: Spends,
+) -> Result<(P2ConditionsOrSingleton, Bytes32)> {
+    let conditions =
+        Conditions::new().create_coin(SETTLEMENT_PAYMENT_HASH.into(), amount, Memos::None);
     let delegated_spend = ctx.delegated_spend(conditions.clone())?;
-    let conditions_hash = ctx.tree_hash(delegated_spend.puzzle).into();
+    let quoted_conditions_hash = ctx.tree_hash(delegated_spend.puzzle).into();
+    let conditions_ptr = ctx.alloc(&conditions)?;
+    let conditions_hash = ctx.tree_hash(conditions_ptr).into();
     let p2 = P2ConditionsOrSingleton::from_quoted_conditions_hash(
         alice.info.launcher_id,
         0,
-        conditions_hash,
+        quoted_conditions_hash,
         version,
     );
     let memos = ctx.memos(&clvm_list!(alice.p2_puzzle_hash, &conditions))?;
@@ -3490,18 +3764,38 @@ fn test_clear_signing_spend_p2_conditions_or_singleton_vault(
         .p2_puzzles
         .insert(p2.tree_hash(), TestP2Puzzle::P2ConditionsOrSingleton(p2));
 
-    let _ = alice.spend(
-        &mut sim,
-        &mut ctx,
-        &[Action::send(Id::Xch, p2.tree_hash().into(), 1000, memos)],
-    )?;
+    let actions = [Action::send(id, p2.tree_hash().into(), amount, memos)];
+    let _ = alice.custom_spend(sim, ctx, &actions, spends, Conditions::new())?;
 
-    let actions = [Action::send(
-        Id::Xch,
-        alice.p2_puzzle_hash,
-        1000,
-        Memos::None,
-    )];
+    Ok((p2, conditions_hash))
+}
+
+#[rstest]
+fn test_clear_signing_spend_p2_conditions_or_singleton_vault(
+    #[values(
+        P2ConditionsOrSingletonVersion::Legacy,
+        P2ConditionsOrSingletonVersion::FixedPuzzleMember
+    )]
+    version: P2ConditionsOrSingletonVersion,
+    #[values(
+        P2ConditionsOrSingletonReveal::Puzzle,
+        P2ConditionsOrSingletonReveal::FixedPath
+    )]
+    reveal: P2ConditionsOrSingletonReveal,
+    #[values(true, false)] allow_unbound: bool,
+) -> Result<()> {
+    let mut sim = Simulator::new();
+    let mut ctx = SpendContext::new();
+
+    let mut alice = TestVault::mint(&mut sim, &mut ctx, 1000)?;
+    let (p2, conditions_hash) =
+        send_to_p2_conditions_or_singleton(&mut sim, &mut ctx, &mut alice, Id::Xch, 1000, version)?;
+
+    // The fee is reserved by the spend of the p2 conditions or singleton coin, which is the only coin spent.
+    let actions = [
+        Action::send(Id::Xch, alice.p2_puzzle_hash, 900, Memos::None),
+        Action::fee(100),
+    ];
 
     let mut spends = Spends::new(alice.p2_puzzle_hash);
     alice.select_coins(&sim, &mut spends, &Deltas::from_actions(&actions))?;
@@ -3514,13 +3808,29 @@ fn test_clear_signing_spend_p2_conditions_or_singleton_vault(
     let result = alice.custom_spend(&mut sim, &mut ctx, &actions, spends, Conditions::new())?;
 
     let mut reveals = Reveals::from_coin_spends(&mut ctx, &result.spend_bundle.coin_spends)?;
-    reveals.reveal_p2_conditions_or_singleton(p2);
-    let tx = parse_vault_transaction(
+    reveal.reveal(&mut reveals, p2, conditions_hash)?;
+
+    let result = parse_vault_transaction_with_options(
         reveals,
         &mut ctx,
         alice.info.launcher_id,
         result.delegated_spend,
-    )?;
+        ClearSigningOptions {
+            allow_unbound_p2_conditions_or_singleton_spends: allow_unbound,
+        },
+    );
+
+    let is_message_bound = reveal.is_message_bound(version);
+
+    if !is_message_bound && !allow_unbound {
+        assert!(matches!(
+            result.unwrap_err(),
+            DriverError::UnboundP2ConditionsOrSingletonSpend
+        ));
+        return Ok(());
+    }
+
+    let tx = result?;
 
     assert_eq!(tx.spends.len(), 1);
 
@@ -3529,9 +3839,452 @@ fn test_clear_signing_spend_p2_conditions_or_singleton_vault(
     assert_eq!(spend.asset.coin().puzzle_hash, p2.tree_hash().into());
     assert_eq!(spend.children.len(), 1);
 
+    let CustodyInfo::P2ConditionsOrSingleton(info) = &spend.custody else {
+        panic!("expected a p2 conditions or singleton spend");
+    };
+    assert_eq!(
+        info.fixed_path_version,
+        (reveal == P2ConditionsOrSingletonReveal::FixedPath).then_some(version)
+    );
+    assert_eq!(info.is_message_bound(), is_message_bound);
+    assert_eq!(spend.custody.is_message_bound(), is_message_bound);
+
     let child = &spend.children[0];
-    assert_eq!(child.asset.coin().amount, 1000);
+    assert_eq!(child.asset.coin().amount, 900);
     assert_eq!(child.memos.p2_puzzle_hash, alice.p2_puzzle_hash);
+
+    // The reserved fee and the child are only guaranteed if the spend is bound to the vault's message. Otherwise,
+    // the fixed path could receive the message without outputting them, so the whole coin is left unaccounted for.
+    let (reserved_fee, output_amount, unaccounted_amount) = if is_message_bound {
+        (100, 900, 0)
+    } else {
+        (0, 0, 1000)
+    };
+    assert_eq!(tx.reserved_fee, reserved_fee);
+
+    let flow = asset_flow(&tx.asset_flows, ClearSigningAsset::Xch).expect("xch flow");
+    assert_eq!(flow.input_amount, 1000);
+    assert_eq!(flow.output_amount, output_amount);
+    assert_eq!(flow.unaccounted_amount, unaccounted_amount);
+
+    // Nor is the child one of the coins that remain at the end of the transaction.
+    assert_eq!(
+        iter_final_children(&tx.spends).count(),
+        usize::from(is_message_bound)
+    );
+
+    Ok(())
+}
+
+/// The time bounds that decide whether a clawback can be trusted can't come from a spend that isn't bound to the
+/// vault's message, since its fixed path could receive the message instead without asserting them.
+#[rstest]
+fn test_clear_signing_unbound_p2_conditions_or_singleton_cant_assert_expiry(
+    #[values(
+        P2ConditionsOrSingletonVersion::Legacy,
+        P2ConditionsOrSingletonVersion::FixedPuzzleMember
+    )]
+    version: P2ConditionsOrSingletonVersion,
+    #[values(
+        P2ConditionsOrSingletonReveal::Puzzle,
+        P2ConditionsOrSingletonReveal::FixedPath
+    )]
+    reveal: P2ConditionsOrSingletonReveal,
+) -> Result<()> {
+    let mut sim = Simulator::new();
+    let mut ctx = SpendContext::new();
+
+    let (mut alice, clawback, clawback_coin) = push_through_setup(&mut sim, &mut ctx)?;
+    let (p2, conditions_hash) =
+        send_to_p2_conditions_or_singleton(&mut sim, &mut ctx, &mut alice, Id::Xch, 2, version)?;
+
+    let actions = [Action::send(Id::Xch, alice.p2_puzzle_hash, 2, Memos::None)];
+
+    let mut spends = Spends::new(alice.p2_puzzle_hash);
+    alice.select_coins(&sim, &mut spends, &Deltas::from_actions(&actions))?;
+    let coin = spends.xch.items[0].asset;
+    assert_eq!(coin.puzzle_hash, p2.tree_hash().into());
+
+    // Only the p2 conditions or singleton spend asserts that the clawback has expired.
+    spends
+        .conditions
+        .required
+        .push(Condition::assert_my_coin_id(coin.coin_id()));
+    spends
+        .conditions
+        .required
+        .push(Condition::assert_seconds_absolute(clawback.seconds));
+
+    let vault_conditions = Conditions::new().assert_concurrent_spend(clawback_coin.coin_id());
+
+    let mut result =
+        alice.partial_custom_spend(&mut sim, &mut ctx, &actions, spends, vault_conditions)?;
+
+    clawback.push_through_coin_spend(&mut ctx, clawback_coin)?;
+    result.spend_bundle.coin_spends.extend(ctx.take());
+
+    let mut reveals = Reveals::from_coin_spends(&mut ctx, &result.spend_bundle.coin_spends)?;
+    reveals.reveal_clawback(clawback);
+    reveal.reveal(&mut reveals, p2, conditions_hash)?;
+    let tx = parse_vault_transaction(
+        reveals,
+        &mut ctx,
+        alice.info.launcher_id,
+        result.delegated_spend,
+    )?;
+
+    assert!(tx.spends.iter().any(|spend| spend.asset.coin() == coin));
+    assert_eq!(
+        tx.spends
+            .iter()
+            .any(|spend| spend.asset.coin() == clawback_coin),
+        reveal.is_message_bound(version)
+    );
+
+    Ok(())
+}
+
+/// The vault's TAIL message is sent to the coin, so a fixed path that can receive the vault's message instead can
+/// receive it too, without running the TAIL. Then the issuance isn't verified, and the melted value isn't counted.
+#[rstest]
+fn test_clear_signing_unbound_p2_conditions_or_singleton_issuance(
+    #[values(
+        P2ConditionsOrSingletonVersion::Legacy,
+        P2ConditionsOrSingletonVersion::FixedPuzzleMember
+    )]
+    version: P2ConditionsOrSingletonVersion,
+    #[values(
+        P2ConditionsOrSingletonReveal::Puzzle,
+        P2ConditionsOrSingletonReveal::FixedPath
+    )]
+    reveal: P2ConditionsOrSingletonReveal,
+) -> Result<()> {
+    let mut sim = Simulator::new();
+    let mut ctx = SpendContext::new();
+
+    let mut alice = TestVault::mint(&mut sim, &mut ctx, 1001)?;
+
+    let tail_puzzle = ctx.curry(EverythingWithSingletonTailArgs::new(
+        alice.info.launcher_id,
+        Bytes::default(),
+    ))?;
+    let tail_solution = ctx.alloc(&EverythingWithSingletonTailSolution::new(
+        alice.info.custody_hash.into(),
+    ))?;
+    let tail_spend = Spend::new(tail_puzzle, tail_solution);
+
+    let result = alice.spend(
+        &mut sim,
+        &mut ctx,
+        &[Action::issue_cat(tail_spend, None, 1000)],
+    )?;
+    let id = Id::Existing(result.outputs.cats[0][0].info.asset_id);
+
+    let (p2, conditions_hash) =
+        send_to_p2_conditions_or_singleton(&mut sim, &mut ctx, &mut alice, id, 1000, version)?;
+
+    // Melt 100 of the CAT.
+    let actions = [
+        Action::run_tail(id, tail_spend, Delta::new(0, 100)),
+        Action::send(id, alice.p2_puzzle_hash, 900, Memos::None),
+    ];
+
+    let mut spends = Spends::new(alice.p2_puzzle_hash);
+    alice.select_coins(&sim, &mut spends, &Deltas::from_actions(&actions))?;
+    let cat = spends.cats[&id].items[0].asset;
+    assert_eq!(cat.info.p2_puzzle_hash, p2.tree_hash().into());
+
+    let SpendKind::Conditions(spend) = &mut spends.cats[&id].items[0].kind else {
+        unreachable!("the CAT is spent with conditions");
+    };
+    spend.add_conditions(Conditions::new().assert_my_coin_id(cat.coin.coin_id()));
+
+    let result = alice.custom_spend(&mut sim, &mut ctx, &actions, spends, Conditions::new())?;
+
+    let mut reveals = Reveals::from_coin_spends(&mut ctx, &result.spend_bundle.coin_spends)?;
+    reveal.reveal(&mut reveals, p2, conditions_hash)?;
+    let tx = parse_vault_transaction(
+        reveals,
+        &mut ctx,
+        alice.info.launcher_id,
+        result.delegated_spend,
+    )?;
+
+    let is_message_bound = reveal.is_message_bound(version);
+
+    assert_eq!(tx.issuances.len(), 1);
+    assert_eq!(tx.issuances[0].coin_id, cat.coin.coin_id());
+    assert_eq!(tx.issuances[0].extra_delta, -100);
+    assert_eq!(tx.issuances[0].verified, is_message_bound);
+
+    let flow = asset_flow(&tx.asset_flows, ClearSigningAsset::Xch).expect("xch flow");
+    assert_eq!(flow.issued_amount, if is_message_bound { 100 } else { 0 });
+
+    Ok(())
+}
+
+/// A revocable CAT held by a [`P2ConditionsOrSingleton`] of the vault isn't trusted, even though its hidden puzzle is
+/// the vault's, and even if the spend is bound to the vault's message. Only a revocable CAT whose paths are both a
+/// [`P2Singleton`](crate::P2Singleton) of the vault is trusted. This case would be safe too, but it's deliberately
+/// excluded, so that the unbound rule can't be sidestepped through the revocable exception.
+#[rstest]
+fn test_clear_signing_revocable_cat_in_p2_conditions_or_singleton_issuance(
+    #[values(
+        P2ConditionsOrSingletonVersion::Legacy,
+        P2ConditionsOrSingletonVersion::FixedPuzzleMember
+    )]
+    version: P2ConditionsOrSingletonVersion,
+    #[values(
+        P2ConditionsOrSingletonReveal::Puzzle,
+        P2ConditionsOrSingletonReveal::FixedPath
+    )]
+    reveal: P2ConditionsOrSingletonReveal,
+) -> Result<()> {
+    let mut sim = Simulator::new();
+    let mut ctx = SpendContext::new();
+
+    let mut alice = TestVault::mint(&mut sim, &mut ctx, 1001)?;
+
+    let tail_puzzle = ctx.curry(EverythingWithSingletonTailArgs::new(
+        alice.info.launcher_id,
+        Bytes::default(),
+    ))?;
+    let tail_solution = ctx.alloc(&EverythingWithSingletonTailSolution::new(
+        alice.info.custody_hash.into(),
+    ))?;
+    let tail_spend = Spend::new(tail_puzzle, tail_solution);
+
+    let cat = issue_revocable_cat(&mut sim, &mut ctx, &alice, alice.p2_puzzle_hash, 1000)?;
+    let id = Id::Existing(cat.info.asset_id);
+
+    // The test wallet can't find revocable coins whose hidden puzzle is the vault's, so they're spent directly.
+    let mut spends = Spends::new(alice.p2_puzzle_hash);
+    spends.add(cat);
+    let (p2, conditions_hash) = send_to_p2_conditions_or_singleton_with(
+        &mut sim, &mut ctx, &mut alice, id, 1000, version, spends,
+    )?;
+
+    // Melt the CAT, and reserve a fee that only the CAT's spend pays.
+    let actions = [Action::run_tail(id, tail_spend, Delta::new(0, 1000))];
+
+    let cat = cat.child(p2.tree_hash().into(), 1000);
+    assert_eq!(cat.info.hidden_puzzle_hash, Some(alice.p2_puzzle_hash));
+    assert_eq!(
+        sim.coin_state(cat.coin.coin_id())
+            .map(|state| state.spent_height),
+        Some(None)
+    );
+
+    // The vault's XCH receives the melted value as change.
+    let mut spends = Spends::new(alice.p2_puzzle_hash);
+    spends.add(cat);
+    spends.add(sim.unspent_coins(alice.p2_puzzle_hash, false)[0]);
+
+    let SpendKind::Conditions(spend) = &mut spends.cats[&id].items[0].kind else {
+        unreachable!("the CAT is spent with conditions");
+    };
+    spend.add_conditions(
+        Conditions::new()
+            .assert_my_coin_id(cat.coin.coin_id())
+            .reserve_fee(1),
+    );
+
+    // The fee is only reserved, so the transaction isn't valid on its own, but it's only parsed.
+    let result =
+        alice.partial_custom_spend(&mut sim, &mut ctx, &actions, spends, Conditions::new())?;
+
+    let mut reveals = Reveals::from_coin_spends(&mut ctx, &result.spend_bundle.coin_spends)?;
+    reveal.reveal(&mut reveals, p2, conditions_hash)?;
+    let tx = parse_vault_transaction(
+        reveals,
+        &mut ctx,
+        alice.info.launcher_id,
+        result.delegated_spend,
+    )?;
+
+    let spend = tx
+        .spends
+        .iter()
+        .find(|spend| spend.asset.coin().coin_id() == cat.coin.coin_id())
+        .expect("the CAT is spent");
+    assert_eq!(
+        spend.custody.is_message_bound(),
+        reveal.is_message_bound(version)
+    );
+
+    assert_eq!(tx.issuances.len(), 1);
+    assert_eq!(tx.issuances[0].coin_id, cat.coin.coin_id());
+    assert_eq!(tx.issuances[0].extra_delta, -1000);
+    assert!(!tx.issuances[0].verified);
+    assert_eq!(tx.reserved_fee, 0);
+
+    let flow = asset_flow(&tx.asset_flows, ClearSigningAsset::Xch).expect("xch flow");
+    assert_eq!(flow.issued_amount, 0);
+
+    Ok(())
+}
+
+/// The children of a spend that isn't bound to the vault's message may not be created, so they can't make up a linked
+/// offer.
+#[rstest]
+fn test_clear_signing_unbound_p2_conditions_or_singleton_linked_offer(
+    #[values(
+        P2ConditionsOrSingletonVersion::Legacy,
+        P2ConditionsOrSingletonVersion::FixedPuzzleMember
+    )]
+    version: P2ConditionsOrSingletonVersion,
+    #[values(
+        P2ConditionsOrSingletonReveal::Puzzle,
+        P2ConditionsOrSingletonReveal::FixedPath
+    )]
+    reveal: P2ConditionsOrSingletonReveal,
+) -> Result<()> {
+    let mut sim = Simulator::new();
+    let mut ctx = SpendContext::new();
+
+    let mut alice = TestVault::mint(&mut sim, &mut ctx, 1000)?;
+    let (p2, conditions_hash) =
+        send_to_p2_conditions_or_singleton(&mut sim, &mut ctx, &mut alice, Id::Xch, 1000, version)?;
+
+    // The spend makes an offer, by pre-splitting the coin into another p2 conditions or singleton.
+    let offer_conditions =
+        Conditions::new().create_coin(SETTLEMENT_PAYMENT_HASH.into(), 1000, Memos::None);
+    let offer_delegated_spend = ctx.delegated_spend(offer_conditions.clone())?;
+    let offer_p2 = P2ConditionsOrSingleton::from_quoted_conditions_hash(
+        alice.info.launcher_id,
+        1,
+        ctx.tree_hash(offer_delegated_spend.puzzle).into(),
+        P2ConditionsOrSingletonVersion::FixedPuzzleMember,
+    );
+    let memos = ctx.memos(&clvm_list!(alice.p2_puzzle_hash, &offer_conditions))?;
+
+    let actions = [Action::send(
+        Id::Xch,
+        offer_p2.tree_hash().into(),
+        1000,
+        memos,
+    )];
+
+    let mut spends = Spends::new(alice.p2_puzzle_hash);
+    alice.select_coins(&sim, &mut spends, &Deltas::from_actions(&actions))?;
+    let coin = spends.xch.items[0].asset;
+    assert_eq!(coin.puzzle_hash, p2.tree_hash().into());
+    spends
+        .conditions
+        .required
+        .push(Condition::assert_my_coin_id(coin.coin_id()));
+
+    let result = alice.custom_spend(&mut sim, &mut ctx, &actions, spends, Conditions::new())?;
+
+    let mut reveals = Reveals::from_coin_spends(&mut ctx, &result.spend_bundle.coin_spends)?;
+    reveal.reveal(&mut reveals, p2, conditions_hash)?;
+    reveals.reveal_p2_conditions_or_singleton(offer_p2);
+    let tx = parse_vault_transaction(
+        reveals,
+        &mut ctx,
+        alice.info.launcher_id,
+        result.delegated_spend,
+    )?;
+
+    let spend = tx
+        .spends
+        .iter()
+        .find(|spend| spend.asset.coin() == coin)
+        .expect("the p2 conditions or singleton spend is verified");
+    assert!(matches!(
+        spend.children[0].transfer_type,
+        TransferType::OfferPreSplit(_)
+    ));
+
+    assert_eq!(tx.linked_offer.is_some(), reveal.is_message_bound(version));
+
+    Ok(())
+}
+
+#[rstest]
+fn test_clear_signing_reveal_p2_conditions_or_singleton_wrong_fixed_path(
+    #[values(
+        P2ConditionsOrSingletonVersion::Legacy,
+        P2ConditionsOrSingletonVersion::FixedPuzzleMember
+    )]
+    version: P2ConditionsOrSingletonVersion,
+) {
+    let conditions_hash = Bytes32::new([2; 32]);
+    let quoted_conditions_hash = clvm_quote!(TreeHash::from(conditions_hash))
+        .tree_hash()
+        .into();
+
+    let p2 = P2ConditionsOrSingleton::from_quoted_conditions_hash(
+        Bytes32::new([1; 32]),
+        0,
+        quoted_conditions_hash,
+        version,
+    );
+
+    let mut reveals = Reveals::default();
+
+    // The quoted conditions hash isn't accepted in place of the conditions hash, since it's quoted again.
+    for wrong_hash in [Bytes32::new([3; 32]), quoted_conditions_hash] {
+        assert!(matches!(
+            reveals
+                .reveal_p2_conditions_or_singleton_fixed_path(p2, wrong_hash)
+                .unwrap_err(),
+            DriverError::WrongP2ConditionsOrSingletonFixedPath
+        ));
+    }
+
+    // A fixed path that doesn't match isn't revealed, not even as the puzzle alone.
+    assert!(reveals.p2_puzzle(p2.tree_hash()).is_none());
+
+    let fixed_path_version = |reveals: &Reveals| match reveals.p2_puzzle(p2.tree_hash()) {
+        Some(RevealedP2Puzzle::P2ConditionsOrSingleton {
+            p2: revealed,
+            fixed_path_version,
+        }) => {
+            assert_eq!(revealed.tree_hash(), p2.tree_hash());
+            *fixed_path_version
+        }
+        other => panic!("expected a revealed p2 conditions or singleton, got {other:?}"),
+    };
+
+    reveals.reveal_p2_conditions_or_singleton(p2);
+    assert_eq!(fixed_path_version(&reveals), None);
+
+    reveals
+        .reveal_p2_conditions_or_singleton_fixed_path(p2, conditions_hash)
+        .unwrap();
+    assert_eq!(fixed_path_version(&reveals), Some(version));
+
+    // Revealing the puzzle alone again doesn't forget the fixed path.
+    reveals.reveal_p2_conditions_or_singleton(p2);
+    assert_eq!(fixed_path_version(&reveals), Some(version));
+}
+
+/// A fixed puzzle member only fixes the hash of its delegated puzzle. If that puzzle isn't a quote, the fixed path
+/// can output whatever its solution says, so it can't be revealed as a fixed path that is bound to the vault's message.
+#[test]
+fn test_clear_signing_reveal_p2_conditions_or_singleton_unquoted_fixed_puzzle() -> Result<()> {
+    let mut ctx = SpendContext::new();
+
+    // A puzzle that outputs its solution as conditions.
+    let echo = ctx.alloc(&1)?;
+    let echo_hash: Bytes32 = ctx.tree_hash(echo).into();
+
+    let p2 = P2ConditionsOrSingleton::from_quoted_conditions_hash(
+        Bytes32::new([1; 32]),
+        0,
+        echo_hash,
+        P2ConditionsOrSingletonVersion::FixedPuzzleMember,
+    );
+
+    let mut reveals = Reveals::default();
+
+    assert!(matches!(
+        reveals
+            .reveal_p2_conditions_or_singleton_fixed_path(p2, echo_hash)
+            .unwrap_err(),
+        DriverError::WrongP2ConditionsOrSingletonFixedPath
+    ));
 
     Ok(())
 }
@@ -3613,6 +4366,37 @@ fn test_clear_signing_offer() -> Result<()> {
     let payment = &tx.asserted_payments[0];
     assert_eq!(payment.asset, ClearSigningAsset::Xch);
     assert_eq!(payment.notarized_payment, notarized_payment);
+
+    // The maker's asset flows. The offered coin is sent to the settlement payments puzzle, which is left out of the
+    // output amount, so it's counted as unaccounted for, the same as a fee would be. This pins the current behaviour.
+    assert_eq!(
+        tx.asset_flows,
+        [
+            AssetFlow {
+                asset: ClearSigningAsset::Cat {
+                    asset_id: asset_id.unwrap(),
+                    hidden_puzzle_hash: None,
+                },
+                input_amount: 1000,
+                output_amount: 0,
+                issued_amount: 0,
+                melted_amount: 0,
+                received_amount: 0,
+                paid_amount: 0,
+                unaccounted_amount: 1000,
+            },
+            AssetFlow {
+                asset: ClearSigningAsset::Xch,
+                input_amount: 0,
+                output_amount: 0,
+                issued_amount: 0,
+                melted_amount: 0,
+                received_amount: 1000,
+                paid_amount: 0,
+                unaccounted_amount: 0,
+            },
+        ]
+    );
 
     // Take the offer
     let settlement_cat = result.outputs.cats[0][0];
@@ -3796,14 +4580,62 @@ fn test_clear_signing_nft_offer() -> Result<()> {
     assert_eq!(xch_payment.asset, ClearSigningAsset::Xch);
     assert_eq!(xch_payment.notarized_payment, notarized_payment);
 
+    // The maker's asset flows. The offered coin is sent to the settlement payments puzzle, which is left out of the
+    // output amount, so it's counted as unaccounted for, the same as a fee would be. This pins the current behaviour.
+    assert_eq!(
+        tx.asset_flows,
+        [
+            AssetFlow {
+                asset: ClearSigningAsset::Nft {
+                    launcher_id: nft.info.launcher_id,
+                    metadata: nft.info.metadata,
+                    metadata_updater_puzzle_hash: nft.info.metadata_updater_puzzle_hash,
+                    royalty_puzzle_hash: nft.info.royalty_puzzle_hash,
+                    royalty_basis_points: nft.info.royalty_basis_points,
+                },
+                input_amount: 1,
+                output_amount: 0,
+                issued_amount: 0,
+                melted_amount: 0,
+                received_amount: 0,
+                paid_amount: 0,
+                unaccounted_amount: 1,
+            },
+            AssetFlow {
+                asset: ClearSigningAsset::Xch,
+                input_amount: 0,
+                output_amount: 0,
+                issued_amount: 0,
+                melted_amount: 0,
+                received_amount: 1000,
+                paid_amount: 0,
+                unaccounted_amount: 0,
+            },
+        ]
+    );
+
     // Take the offer
     let settlement_nft = result.outputs.nfts[0];
     let maker_bundle = result.spend_bundle;
 
+    // The royalty is paid with `settle_royalty`, which makes the same payment as the maker asserted.
     let actions = [
         Action::settle(Id::Xch, notarized_payment.clone()),
-        Action::settle(Id::Xch, royalty_payment.clone()),
+        Action::settle_royalty(
+            &mut ctx,
+            Id::Xch,
+            nft.info.launcher_id,
+            nft.info.royalty_puzzle_hash,
+            30,
+        )?,
     ];
+    let Action::Settle(royalty_settlement) = &actions[1] else {
+        unreachable!("settle_royalty settles a payment");
+    };
+    assert_eq!(
+        tree_hash_notarized_payment(&ctx, &royalty_settlement.notarized_payment),
+        royalty_payment_hash
+    );
 
     let mut spends = Spends::new(bob.p2_puzzle_hash);
     spends.add(settlement_nft);
@@ -4092,6 +4924,25 @@ fn test_clear_signing_single_sided_offer() -> Result<()> {
     assert_eq!(tx.asserted_payments.len(), 0);
     assert_eq!(tx.received_payments.len(), 0);
     assert_eq!(tx.external_payments.len(), 0);
+
+    // The maker's asset flows. The offered coin is sent to the settlement payments puzzle, which is left out of the
+    // output amount, so it's counted as unaccounted for, the same as a fee would be. Nothing is requested in return. This pins the current behaviour.
+    assert_eq!(
+        tx.asset_flows,
+        [AssetFlow {
+            asset: ClearSigningAsset::Cat {
+                asset_id: asset_id.unwrap(),
+                hidden_puzzle_hash: None,
+            },
+            input_amount: 1000,
+            output_amount: 0,
+            issued_amount: 0,
+            melted_amount: 0,
+            received_amount: 0,
+            paid_amount: 0,
+            unaccounted_amount: 1000,
+        }]
+    );
 
     // Take the offer
     let settlement_cat = result.outputs.cats[0][0];
@@ -4556,6 +5407,72 @@ fn test_clear_signing_vault_take_one_sided_offer(
         let xch = xch_asset_flow(&tx.asset_flows);
         assert_eq!(xch.input_amount, 1000);
         assert_eq!(xch.output_amount, 1000 - u128::from(fee));
+    }
+
+    Ok(())
+}
+
+/// The vault takes an offer of XCH while spending only a revocable CAT, so the CAT spend is the first spend that can
+/// emit the transaction-wide conditions, and the fee comes from the offered XCH. The CAT spend's conditions can't be
+/// trusted, since the issuer could revoke the coin instead, so the received payment and the fee are only shown if
+/// the vault emits them itself, with `return_transaction_conditions`.
+#[rstest]
+fn test_clear_signing_take_paid_with_revocable_cat(
+    #[values(false, true)] return_transaction_conditions: bool,
+) -> Result<()> {
+    let mut sim = Simulator::new();
+    let mut ctx = SpendContext::new();
+
+    let offer = make_one_sided_offer(&mut sim, &mut ctx, AssetKind::Xch, 10)?;
+    // The vault's only XCH is used to issue the CAT, which someone else can revoke.
+    let bob = TestVault::mint(&mut sim, &mut ctx, 1)?;
+    let cat = issue_revocable_cat(&mut sim, &mut ctx, &bob, Bytes32::new([1; 32]), 1)?;
+    let hint = ctx.hint(bob.p2_puzzle_hash)?;
+
+    let OfferedCoin::Xch(offered) = offer.offered else {
+        unreachable!("the offer is of XCH");
+    };
+
+    let mut spends = Spends::new(bob.p2_puzzle_hash);
+    spends.add(offered);
+    spends.add(cat);
+    spends.conditions.return_transaction_conditions = return_transaction_conditions;
+
+    let actions = [
+        Action::send(Id::Existing(cat.info.asset_id), bob.p2_puzzle_hash, 1, hint),
+        Action::fee(1),
+    ];
+
+    let result =
+        bob.partial_custom_spend(&mut sim, &mut ctx, &actions, spends, Conditions::new())?;
+    let reveals = Reveals::from_coin_spends(&mut ctx, &result.spend_bundle.coin_spends)?;
+    let tx = parse_vault_transaction(
+        reveals,
+        &mut ctx,
+        bob.info.launcher_id,
+        result.delegated_spend,
+    )?;
+
+    sim.new_transaction(SpendBundle::new(
+        [
+            offer.maker_bundle.coin_spends,
+            result.spend_bundle.coin_spends,
+        ]
+        .concat(),
+        offer.maker_bundle.aggregated_signature + &result.spend_bundle.aggregated_signature,
+    ))?;
+
+    // The XCH spend isn't the vault's, so only the CAT spend is verified either way.
+    assert_eq!(tx.spends.len(), 1);
+    assert_eq!(tx.spends[0].asset.coin(), cat.coin);
+
+    if return_transaction_conditions {
+        assert_eq!(received_payment_amount(&tx, ClearSigningAsset::Xch), 9);
+        assert_eq!(tx.received_payments.len(), 1);
+        assert_eq!(tx.reserved_fee, 1);
+    } else {
+        assert!(tx.received_payments.is_empty());
+        assert_eq!(tx.reserved_fee, 0);
     }
 
     Ok(())

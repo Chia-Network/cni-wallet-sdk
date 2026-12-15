@@ -57,6 +57,9 @@ pub enum TestP2Puzzle {
     P2ConditionsOrSingleton(P2ConditionsOrSingleton),
     P2Singleton(P2Singleton),
     Clawback(ClawbackV2),
+    /// A partial offer, which the vault spends with its maker path.
+    #[cfg(feature = "chip-0052")]
+    PartialOffer(crate::PartialOfferInfo),
 }
 
 #[derive(Debug, Clone)]
@@ -237,10 +240,22 @@ impl TestVault {
         ctx: &mut SpendContext,
         actions: &[Action],
         mut spends: Spends,
-        mut vault_conditions: Conditions,
+        vault_conditions: Conditions,
     ) -> Result<TransactionData> {
         let deltas = spends.apply(ctx, actions)?;
-        let spends = spends.prepare(ctx, &deltas, Relation::None)?;
+        self.partial_applied_spend(sim, ctx, spends, &deltas, vault_conditions)
+    }
+
+    /// Like [`Self::partial_custom_spend`], but for spends that the actions have already been applied to.
+    pub fn partial_applied_spend(
+        &self,
+        sim: &mut Simulator,
+        ctx: &mut SpendContext,
+        spends: Spends,
+        deltas: &Deltas,
+        mut vault_conditions: Conditions,
+    ) -> Result<TransactionData> {
+        let spends = spends.prepare(ctx, deltas, Relation::None)?;
 
         // Conditions that no coin spend could emit are emitted by the vault itself.
         vault_conditions = vault_conditions.extend(spends.unplaced_conditions.clone());
@@ -480,6 +495,25 @@ impl TestVault {
 
                     clawback.receiver_spend(ctx, inner_spend)?
                 }
+            }
+            #[cfg(feature = "chip-0052")]
+            TestP2Puzzle::PartialOffer(info) => {
+                let inner_spend =
+                    self.spend_p2_puzzle(ctx, info.maker_puzzle_hash, delegated_spend, timestamp)?;
+
+                let merkle_tree = info.merkle_tree();
+                let merkle_proof = merkle_tree
+                    .proof(info.maker_puzzle_hash)
+                    .expect("maker path should be a leaf");
+
+                crate::P2OneOfManyLayer::new(merkle_tree.root()).construct_spend(
+                    ctx,
+                    chia_sdk_types::puzzles::P2OneOfManySolution::new(
+                        merkle_proof,
+                        inner_spend.puzzle,
+                        inner_spend.solution,
+                    ),
+                )?
             }
         })
     }

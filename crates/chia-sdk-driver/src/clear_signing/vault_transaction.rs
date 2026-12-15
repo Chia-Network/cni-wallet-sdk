@@ -11,6 +11,9 @@ use clvm_utils::{ToTreeHash, tree_hash};
 use clvmr::NodePtr;
 use indexmap::{IndexMap, IndexSet};
 
+use super::revocable::{is_replaceable_revocable, must_run_tail};
+#[cfg(feature = "chip-0052")]
+use crate::PartialOfferInfo;
 use crate::{
     AssertedNotarizedPayment, AssertedPayment, ClawbackInfo, ClawbackPath, ClawbackV2,
     ClearSigningAsset, ControlledVaultReceiver, ControlledVaultRecovery, CustodyInfo, DriverError,
@@ -62,7 +65,9 @@ pub struct VaultTransaction {
     pub drop_coins: Vec<DropCoin>,
     /// The spends whose output is guaranteed by the vault (see [`VerifiedSpend`]), and their children. This includes
     /// clawback push-throughs that the vault asserts, which don't need its authorization, and whose coins aren't
-    /// necessarily owned by the vault.
+    /// necessarily owned by the vault. It also includes [`P2ConditionsOrSingleton`](crate::P2ConditionsOrSingleton)
+    /// spends that aren't [`is_message_bound`](CustodyInfo::is_message_bound), if they're allowed, whose children aren't
+    /// guaranteed.
     pub spends: Vec<VerifiedSpend>,
     /// The CAT TAILs run by verified spends, which issue or melt CATs. Each issuance records the coin id of the
     /// spend that output the `RUN_CAT_TAIL` condition, so callers can match it back to the corresponding
@@ -221,6 +226,13 @@ pub struct AssetFlow {
 /// its conditions are fixed by its puzzle (a child of a verified spend, or a clawback push-through). Either way, if
 /// the transaction is valid, this coin is spent and outputs exactly the conditions in
 /// [`custody`](VerifiedSpend::custody). See [`parse_vault_transaction`] for the details.
+///
+/// The exception is a [`P2ConditionsOrSingleton`](crate::P2ConditionsOrSingleton) spend that isn't
+/// [`is_message_bound`](CustodyInfo::is_message_bound), which is only verified if
+/// [`ClearSigningOptions::allow_unbound_p2_conditions_or_singleton_spends`] is set. Its fixed path could receive the
+/// vault's message instead, so its conditions and children aren't guaranteed. Nothing its conditions assert or reserve
+/// is recorded, its children aren't counted as outputs in the [`AssetFlow`]s or as part of a [`LinkedOffer`], and its
+/// CAT issuance isn't [`verified`](Issuance::verified).
 #[derive(Debug, Clone)]
 pub struct VerifiedSpend {
     /// The coin being spent, and the asset it holds.
@@ -233,7 +245,55 @@ pub struct VerifiedSpend {
     pub children: Vec<ParsedChild>,
     /// Whether the coin is a revocable CAT being spent with its hidden puzzle (revoked by the issuer), rather than
     /// its p2 puzzle.
+    ///
+    /// Either way, a revocable CAT's other path can be spent instead, and still consume the vault's message or satisfy
+    /// an `ASSERT_CONCURRENT_SPEND`. So its children are only created if the path that was revealed is the one that's
+    /// spent, and nothing its conditions assert or reserve is trusted, unless both of its paths are the vault's (see
+    /// [`parse_vault_transaction`]).
     pub revoked: bool,
+    /// The revealed partial offer that the coin is locked in, if it's spent with the maker path, which cancels the
+    /// offer (or claws back what's left of it). The maker's custody is in [`custody`](Self::custody), and the coin's
+    /// value is returned to wherever its [`children`](Self::children) go. A partial offer's fill path is never
+    /// verified, since anyone can spend it.
+    #[cfg(feature = "chip-0052")]
+    pub partial_offer: Option<PartialOfferInfo>,
+}
+
+/// Options for [`parse_vault_transaction_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClearSigningOptions {
+    /// Whether a [`P2ConditionsOrSingleton`](crate::P2ConditionsOrSingleton) spend that the vault sends a message to
+    /// is allowed if it isn't bound to the message (see [`P2ConditionsOrSingletonInfo::is_message_bound`]). If it's
+    /// allowed, the spend is verified, but nothing its conditions assert or reserve is recorded, since they aren't
+    /// guaranteed. Otherwise, [`DriverError::UnboundP2ConditionsOrSingletonSpend`] is returned.
+    ///
+    /// This is true by default, since [`Legacy`](crate::P2ConditionsOrSingletonVersion::Legacy) coins are never bound.
+    pub allow_unbound_p2_conditions_or_singleton_spends: bool,
+}
+
+impl Default for ClearSigningOptions {
+    fn default() -> Self {
+        Self {
+            allow_unbound_p2_conditions_or_singleton_spends: true,
+        }
+    }
+}
+
+/// Parses a vault spend into a [`VaultTransaction`] with the default [`ClearSigningOptions`]. See
+/// [`parse_vault_transaction_with_options`].
+pub fn parse_vault_transaction(
+    reveals: Reveals,
+    ctx: &mut SpendContext,
+    launcher_id: Bytes32,
+    delegated_spend: Spend,
+) -> Result<VaultTransaction, DriverError> {
+    parse_vault_transaction_with_options(
+        reveals,
+        ctx,
+        launcher_id,
+        delegated_spend,
+        ClearSigningOptions::default(),
+    )
 }
 
 /// Parses a vault spend into a [`VaultTransaction`] that summarizes what the transaction will do, so that it can be
@@ -254,9 +314,9 @@ pub struct VerifiedSpend {
 ///   [`DriverError::InvalidDelegatedSpendFormat`].
 /// - `launcher_id` is the launcher id of the vault being signed for.
 /// - `reveals` holds the coin spends of the transaction, and anything that can't be derived from them: the clawbacks,
-///   [`P2ConditionsOrSingleton`](crate::P2ConditionsOrSingleton) puzzles, and bags of the coins involved, the vault
-///   nonces of the vault whose transaction it is, the spends of controlled vaults, and the current custody hash (and
-///   coin) of the vault being signed for. Everything in it comes from an untrusted source, and is only used if it's
+///   [`P2ConditionsOrSingleton`](crate::P2ConditionsOrSingleton) puzzles (and their fixed paths), and bags of the
+///   coins involved, the vault nonces of the vault whose transaction it is, the spends of controlled vaults, and the
+///   current custody hash (and coin) of the vault being signed for. Everything in it comes from an untrusted source, and is only used if it's
 ///   consistent with the coins and the signed conditions. See [`Reveals`].
 ///
 /// # What is verified
@@ -273,7 +333,14 @@ pub struct VerifiedSpend {
 /// [`P2ConditionsOrSingleton`](crate::P2ConditionsOrSingleton) of this vault (directly, or inside a revealed
 /// clawback), and the message is the tree hash of the quoted conditions it outputs, or its p2 puzzle is itself a
 /// quoted list of conditions. So the spend can't output anything else without failing the whole transaction. A
-/// [`P2ConditionsOrSingleton`](crate::P2ConditionsOrSingleton) spend must also assert its own coin id. A CAT spend
+/// [`P2ConditionsOrSingleton`](crate::P2ConditionsOrSingleton) spend must also assert its own coin id, and is only
+/// bound to the message if its fixed path is revealed as the
+/// [`FixedPuzzleMember`](crate::P2ConditionsOrSingletonVersion::FixedPuzzleMember) version (see
+/// [`P2ConditionsOrSingletonInfo::is_message_bound`]). Otherwise, its fixed path could receive the message instead, so
+/// it's only allowed if [`ClearSigningOptions::allow_unbound_p2_conditions_or_singleton_spends`] is set, and its
+/// conditions aren't trusted: nothing they assert or reserve is recorded, its children aren't counted as outputs or
+/// as part of a linked offer, since they may not be created, and its CAT issuance isn't verified, since the fixed path
+/// could receive that message too. A CAT spend
 /// that runs an everything with singleton TAIL of this vault (whose singleton struct is the vault's) may also receive a
 /// message that commits to its extra delta (which is the only message that a quoted list of conditions can receive),
 /// and that marks the [`Issuance`] as [`verified`](Issuance::verified). For a controlled vault, that's the controlled
@@ -283,12 +350,32 @@ pub struct VerifiedSpend {
 /// vault, or from a spend that the vault sends a message to that isn't in a clawback), since the sender path could
 /// otherwise consume the message.
 ///
+/// *Revocable CATs.* The vault's message is received by the coin rather than by one of its paths, so a revocable CAT
+/// spent with its p2 puzzle could instead be revoked by the issuer, whose hidden puzzle can receive the same message
+/// while outputting other conditions, and a revoked one could instead be spent by its owner. Its spend is still
+/// verified, but its conditions (its assertions, time bounds, and reserved fees) aren't trusted, so they can't vouch
+/// for the rest of the transaction. The other path could also consume the TAIL's message without running the TAIL, so
+/// its [`Issuance`] isn't [`verified`](Issuance::verified), unless the coin's parent is revealed and isn't a CAT (as
+/// for the eve coin of an issuance), since then the coin has no CAT lineage and every spend of it must run the TAIL.
+///
+/// The exception is a revocable CAT whose p2 puzzle and hidden puzzle are both a [`P2Singleton`](crate::P2Singleton)
+/// of this vault (the revealed path, or one of the [revealed nonces](Reveals::reveal_vault_nonce)), and which isn't in
+/// a clawback. Either path then only runs a delegated puzzle that the vault sends the coin the tree hash of, so it
+/// outputs exactly the conditions that the vault's message commits to, and the spend is trusted like any other spend
+/// of the vault. This is how [`Spends::add_for_revocation`](crate::Spends::add_for_revocation) melts a revoked coin: it
+/// creates a child that the issuer controls with both paths, and the child runs the TAIL. The vault's messages to the
+/// child commit to its coin id, so the transaction is only valid if the revoked coin creates the child, whichever path
+/// it's spent with. Only the wrapping of the outputs differs between the paths (the revocation layer wraps the p2
+/// puzzle's `CREATE_COIN` conditions, but not the hidden puzzle's), so such a spend's children can still differ.
+///
 /// *Spends that are asserted.* The spend of a child of a verified spend is also verified if the vault or a verified
 /// spend whose conditions are trusted asserts it with `ASSERT_CONCURRENT_SPEND`, and its p2 puzzle is a quoted list
-/// of conditions (possibly inside a revealed clawback, whose receiver path is only accepted once the clawback has
-/// expired). Any revealed clawback spent with its push-through path is verified if its spend is asserted, its amount
-/// matches the clawback, and the clawback has expired, with the conditions that the clawback commits to rather than
-/// the revealed solution. A spend that's asserted but can't be parsed returns the error from parsing it.
+/// of conditions (possibly inside a revealed clawback spent with its sender path). A clawback's receiver path isn't
+/// verified this way, since it could be replaced with the sender path before the clawback expires, and with the
+/// push-through path after, which anyone can spend and which creates a different coin. Any revealed clawback spent with
+/// its push-through path is verified if its spend is asserted, its amount matches the clawback, and the clawback has
+/// expired, with the conditions that the clawback commits to rather than the revealed solution. A spend that's asserted
+/// but can't be parsed returns the error from parsing it.
 ///
 /// *Clawbacks.* If a verified spend claws a coin back with the sender path of a clawback, the transaction must also
 /// be guaranteed to expire (with `ASSERT_BEFORE_SECONDS_ABSOLUTE` from the vault, or from a verified spend that isn't
@@ -297,6 +384,16 @@ pub struct VerifiedSpend {
 /// the paths it could be replaced with: the sender path once the transaction is guaranteed to expire in time, the
 /// receiver path once the clawback has expired and only if the vault sends it a message, and the push-through path
 /// never.
+///
+/// *Partial offers* (with the `chip-0052` feature). A coin sent to the p2 puzzle hash of a partial offer revealed with
+/// `Reveals::reveal_partial_offer` is shown as `TransferType::PartialOffer`, with the terms that its puzzle hash
+/// commits to. Its full puzzle hash must be the one the terms produce for the offered asset, and its maker must be one
+/// of the vault's known [`p2_puzzle_hashes`](VaultTransaction::p2_puzzle_hashes). A spend of a revealed partial offer
+/// coin with the maker path (cancelling it) is parsed as the maker's custody, and reported with
+/// `VerifiedSpend::partial_offer`. Its fill path outputs fixed conditions that never receive a message, so the vault's
+/// message can only be received by the maker path, and the spend is trusted like the maker's custody on its own. The
+/// fill path is never verified, since anyone can spend it, so a vault that takes a partial offer only relies on the
+/// payments it asserts, like with any other offer.
 ///
 /// *Settlement payments and offers.* Settlement payments are only reported if their puzzle announcement is asserted
 /// by the vault or a verified spend whose conditions are trusted. Coins set aside for a future offer are rolled up
@@ -357,6 +454,9 @@ pub struct VerifiedSpend {
 ///   be replaced with another path.
 /// - [`DriverError::RevocableChild`] for a CAT child whose revocation layer differs from its parent's.
 /// - [`DriverError::WrongLinkedOfferLauncherId`] for pre-split offer coins of another vault.
+/// - [`DriverError::WrongPartialOfferPuzzleHash`] or [`DriverError::WrongPartialOfferMaker`] for a revealed partial
+///   offer whose terms don't match the coin, or whose maker isn't the vault, and [`DriverError::NestedPartialOffer`]
+///   for a partial offer whose maker path is a revealed clawback or partial offer.
 /// - [`DriverError::UnsupportedAssertedOptionPayment`] for an asserted payment of an option contract.
 /// - [`DriverError::InvalidVaultAmount`] if a vault isn't recreated with [`VAULT_AMOUNT`].
 /// - [`DriverError::MixedVaultMessageEnvelope`] or [`DriverError::VaultMessageEnvelopeChangesVault`] for a vault
@@ -366,6 +466,9 @@ pub struct VerifiedSpend {
 ///   [`DriverError::WrongControlledVaultMessage`], [`DriverError::ControlledVaultTooDeep`], or
 ///   [`DriverError::DuplicateControlledVault`] for an invalid authorization of a controlled vault.
 /// - [`DriverError::WrongSigningVaultPuzzleHash`] if the revealed coin of the vault being signed for doesn't match.
+/// - [`DriverError::UnboundP2ConditionsOrSingletonSpend`] for a
+///   [`P2ConditionsOrSingleton`](crate::P2ConditionsOrSingleton) spend that isn't bound to the vault's message, if the
+///   options don't allow it.
 ///
 /// # Example
 ///
@@ -438,11 +541,12 @@ pub struct VerifiedSpend {
 /// assert_eq!(message.len(), 64);
 /// # Ok::<(), anyhow::Error>(())
 /// ```
-pub fn parse_vault_transaction(
+pub fn parse_vault_transaction_with_options(
     reveals: Reveals,
     ctx: &mut SpendContext,
     launcher_id: Bytes32,
     delegated_spend: Spend,
+    options: ClearSigningOptions,
 ) -> Result<VaultTransaction, DriverError> {
     let signed_delegated_puzzle_hash = tree_hash(ctx, delegated_spend.puzzle).into();
 
@@ -499,7 +603,14 @@ pub fn parse_vault_transaction(
         authorization_path.push(parsed.authorization);
     }
 
-    let mut transaction = parse_vault(reveals, ctx, launcher_id, custody_hash, delegated_spend)?;
+    let mut transaction = parse_vault(
+        reveals,
+        ctx,
+        launcher_id,
+        custody_hash,
+        delegated_spend,
+        options,
+    )?;
 
     // A vault that authorizes another vault to sign messages must also send its message to the controller message coin,
     // so that its spend can never be valid on chain, even if the controlled vault's custody can receive the message some
@@ -646,6 +757,7 @@ fn parse_vault(
     launcher_id: Bytes32,
     custody_hash: Option<Bytes32>,
     delegated_spend: Spend,
+    options: ClearSigningOptions,
 ) -> Result<VaultTransaction, DriverError> {
     let mut facts = Facts::default();
 
@@ -661,6 +773,8 @@ fn parse_vault(
     {
         return Err(DriverError::InvalidVaultAmount);
     }
+
+    let p2_puzzle_hashes = calculate_p2_puzzle_hashes(&reveals, launcher_id);
 
     let mut parsed_spends = HashMap::new();
     let mut parse_errors = HashMap::new();
@@ -712,9 +826,11 @@ fn parse_vault(
     }
 
     // The time bounds decide which clawback spends can be trusted, so they're recorded up front from the spends
-    // that the vault authorizes and that can't be replaced. Any mismatched message fails the transaction below.
+    // that the vault authorizes and that can't be replaced. Any mismatched message fails the transaction below. A
+    // spend that isn't bound to its message could be replaced, so its time bounds aren't recorded.
     for coin_id in messages_by_coin.keys() {
         let Some(ParsedSpend {
+            asset,
             clawback: None,
             custody: Some(custody),
             ..
@@ -723,7 +839,9 @@ fn parse_vault(
             continue;
         };
 
-        if !custody.receives_message() {
+        if !custody.is_message_bound()
+            || is_replaceable_revocable(asset, None, custody, &p2_puzzle_hashes)
+        {
             continue;
         }
 
@@ -762,6 +880,16 @@ fn parse_vault(
                 .unwrap_or(DriverError::MissingSpend));
         };
 
+        // The fixed path could consume the message instead, unless it's the fixed puzzle member version.
+        if !options.allow_unbound_p2_conditions_or_singleton_spends
+            && parsed_spend
+                .custody
+                .as_ref()
+                .is_some_and(CustodyInfo::is_unbound)
+        {
+            return Err(DriverError::UnboundP2ConditionsOrSingletonSpend);
+        }
+
         // The sender path could consume the message instead, unless the clawback has expired.
         if let Some(ClawbackInfo {
             clawback,
@@ -781,6 +909,7 @@ fn parse_vault(
             VaultMessages {
                 messages: &messages,
                 singleton_struct_hash: vault_singleton_struct_hash,
+                p2_puzzle_hashes: &p2_puzzle_hashes,
             },
             &mut issuances,
         )?
@@ -828,16 +957,17 @@ fn parse_vault(
                 continue;
             };
 
-            // Without a vault message, the receiver path could be replaced with the sender path.
-            if let Some(ClawbackInfo {
-                clawback,
-                path: ClawbackPath::Receiver,
-            }) = parsed_spend.clawback
+            // Without a vault message, the receiver path could be replaced with the sender path before the clawback
+            // expires, and with the push-through path after it does, which anyone can spend and which creates one coin
+            // with the receiver puzzle hash rather than the receiver's children. Either way, the spend still satisfies
+            // the assertion, so the children aren't guaranteed to be created in this transaction.
+            if parsed_spend
+                .clawback
+                .is_some_and(|info| info.path == ClawbackPath::Receiver)
                 && !parsed_spend
                     .custody
                     .as_ref()
                     .is_some_and(CustodyInfo::receives_message)
-                && !is_expired(&facts, &clawback)
             {
                 continue;
             }
@@ -879,9 +1009,10 @@ fn parse_vault(
             let spend = &verified_spends[index];
             record_facts(
                 &mut facts,
-                spend.custody.conditions(),
+                &spend.asset,
+                &spend.custody,
                 spend.clawback,
-                spend.custody.receives_message(),
+                &p2_puzzle_hashes,
             );
         }
 
@@ -984,7 +1115,6 @@ fn parse_vault(
 
     let delegated_puzzle_hash = tree_hash(ctx, delegated_spend.puzzle).into();
 
-    let p2_puzzle_hashes = calculate_p2_puzzle_hashes(&reveals, launcher_id);
     let p2_puzzle_hash_set = p2_puzzle_hashes.iter().copied().collect();
     let reserved_fee = facts.reserved_fees().try_into()?;
     let asserted_payments = parse_asserted_requested_payments(&reveals, &facts, ctx)?;
@@ -993,6 +1123,9 @@ fn parse_vault(
         &p2_puzzle_hash_set,
         reveals.asset_info(),
     );
+    #[cfg(feature = "chip-0052")]
+    super::partial_offer::check_created_partial_offers(&verified_spends, &p2_puzzle_hash_set)?;
+
     let linked_offer = build_linked_offer(
         &reveals,
         ctx,
@@ -1105,7 +1238,8 @@ fn is_untrusted_sender(facts: &Facts, spend: &VerifiedSpend) -> bool {
     )
 }
 
-/// The messages that a vault sends to a coin, along with the tree hash of the vault's singleton struct.
+/// The messages that a vault sends to a coin, along with the tree hash of the vault's singleton struct and the vault's
+/// known p2 puzzle hashes.
 ///
 /// The messages are sent by the vault whose transaction it is (the controlled vault at the end of the authorization
 /// path, if there is one), so they can only authorize the extra delta of a TAIL that requires a message from it.
@@ -1115,6 +1249,7 @@ fn is_untrusted_sender(facts: &Facts, spend: &VerifiedSpend) -> bool {
 struct VaultMessages<'a> {
     messages: &'a [VaultMessage],
     singleton_struct_hash: Bytes32,
+    p2_puzzle_hashes: &'a [Bytes32],
 }
 
 fn verify_spend(
@@ -1214,9 +1349,10 @@ fn verify_spend(
 
     record_facts(
         facts,
-        conditions,
+        &parsed_spend.asset,
+        &custody,
         parsed_spend.clawback,
-        custody.receives_message(),
+        vault_messages.p2_puzzle_hashes,
     );
 
     let children = parse_children(reveals, allocator, &parsed_spend.asset, spend, conditions)?;
@@ -1224,7 +1360,23 @@ fn verify_spend(
     // Issuances are either:
     // 1. Invalid, in which case the transaction will atomically fail because this spend is verified
     // 2. Valid, in which case the information is correct
-    if let Some(issuance) = issuance {
+    //
+    // A spend that isn't bound to its message could be replaced, so the TAIL might not run. The TAIL message is sent
+    // to the coin rather than the TAIL, so the replacement can receive it too, and the extra delta isn't verified. The
+    // same goes for a revocable CAT whose other path could be spent instead, unless the coin has no CAT lineage to
+    // prove, in which case every spend of it must run the TAIL.
+    if let Some(mut issuance) = issuance {
+        let is_replaceable = is_replaceable_revocable(
+            &parsed_spend.asset,
+            parsed_spend.clawback,
+            &custody,
+            vault_messages.p2_puzzle_hashes,
+        );
+
+        if custody.is_unbound() || (is_replaceable && !must_run_tail(reveals, spend.coin)) {
+            issuance.verified = false;
+        }
+
         issuances.push(issuance);
     }
 
@@ -1234,6 +1386,8 @@ fn verify_spend(
         custody,
         children,
         revoked: parsed_spend.revoked,
+        #[cfg(feature = "chip-0052")]
+        partial_offer: parsed_spend.partial_offer,
     }))
 }
 
@@ -1242,12 +1396,27 @@ fn verify_spend(
 /// A vault message is received by a coin rather than a puzzle, so another path of a clawback can consume the message
 /// without outputting the conditions it commits to. A clawback spend can therefore only be trusted once the time
 /// bounds rule out the paths it could be replaced with. The time bounds can't come from clawback spends themselves.
+///
+/// For the same reason, a spend that receives a message but isn't bound to it (a
+/// [`P2ConditionsOrSingleton`](crate::P2ConditionsOrSingleton) whose fixed path could receive it instead) is never
+/// trusted, and neither is a revocable CAT whose other path could be spent instead, unless both of its paths are the
+/// vault's.
 fn record_facts(
     facts: &mut Facts,
-    conditions: &[Condition],
+    asset: &ParsedAsset,
+    custody: &CustodyInfo,
     clawback: Option<ClawbackInfo>,
-    is_message_bound: bool,
+    p2_puzzle_hashes: &[Bytes32],
 ) {
+    let is_message_bound = custody.is_message_bound();
+
+    if custody.is_unbound() || is_replaceable_revocable(asset, clawback, custody, p2_puzzle_hashes)
+    {
+        return;
+    }
+
+    let conditions = custody.conditions();
+
     let is_trusted = clawback.is_none_or(|info| match info.path {
         ClawbackPath::Sender => is_sender_trusted(facts, &info.clawback),
         ClawbackPath::Receiver => is_message_bound && is_expired(facts, &info.clawback),
@@ -1296,8 +1465,11 @@ fn build_asset_flows(
     issuances: &[Issuance],
     reserved_fee: u64,
 ) -> Vec<AssetFlow> {
+    // The children of a spend that isn't bound to its message may not be created, so they aren't counted as outputs.
+    // A verified spend of one of them is counted as an input instead.
     let child_coin_ids: HashSet<Bytes32> = spends
         .iter()
+        .filter(|spend| !spend.custody.is_unbound())
         .flat_map(|spend| spend.children.iter())
         .map(|child| child.asset.coin().coin_id())
         .collect();
@@ -1308,6 +1480,7 @@ fn build_asset_flows(
     let xch_child_coin_ids: HashSet<Bytes32> = spends
         .iter()
         .filter(|spend| matches!(spend.asset, ParsedAsset::Xch(_) | ParsedAsset::Bulletin(_)))
+        .filter(|spend| !spend.custody.is_unbound())
         .flat_map(|spend| spend.children.iter())
         .map(|child| child.asset.coin().coin_id())
         .collect();
@@ -1318,6 +1491,10 @@ fn build_asset_flows(
         if !child_coin_ids.contains(&spend.asset.coin().coin_id()) {
             asset_flow_mut(&mut flows, asset_from_parsed(&spend.asset)).input_amount +=
                 u128::from(spend.asset.coin().amount);
+        }
+
+        if spend.custody.is_unbound() {
+            continue;
         }
 
         for child in &spend.children {
@@ -1493,7 +1670,8 @@ fn calculate_p2_puzzle_hashes(reveals: &Reveals, launcher_id: Bytes32) -> Vec<By
 }
 
 /// The children of the spends that aren't spent again by another spend in the list, which are the coins that remain
-/// at the end of the transaction (as far as the verified spends are concerned).
+/// at the end of the transaction (as far as the verified spends are concerned). The children of a spend that isn't
+/// bound to the vault's message (see [`CustodyInfo::is_unbound`]) are left out, since they may not be created.
 pub fn iter_final_children(spends: &[VerifiedSpend]) -> impl Iterator<Item = &ParsedChild> {
     let spent_coin_ids: HashSet<Bytes32> = spends
         .iter()
@@ -1502,6 +1680,7 @@ pub fn iter_final_children(spends: &[VerifiedSpend]) -> impl Iterator<Item = &Pa
 
     spends
         .iter()
+        .filter(|spend| !spend.custody.is_unbound())
         .flat_map(|spend| spend.children.iter())
         .filter(move |child| !spent_coin_ids.contains(&child.asset.coin().coin_id()))
 }

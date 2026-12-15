@@ -1,7 +1,7 @@
 [package]
 publish = false
 name = "cni-wallet-sdk-wasm"
-version = "0.42.0"
+version = "0.43.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "WASM bindings for the Chia Wallet SDK."
@@ -36,4 +36,7 @@ console_error_panic_hook = { workspace = true }
 ignored = ["chia-sdk-bindings", "getrandom", "getrandom-04", "wasm-bindgen-futures", "js-sys"]
 
 [package.metadata.wasm-pack.profile.release]
-wasm-opt = false
+# `-O` is wasm-pack's default. Rust now emits bulk memory and non-trapping float-to-int instructions,
+# which wasm-opt has to be told about. These flag names work with old and new binaryen releases
+# (`--enable-bulk-memory-opt` does not exist before binaryen 121).
+wasm-opt = ["-O", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]
