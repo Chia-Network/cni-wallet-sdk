@@ -1,11 +1,11 @@
 ---
 name: sync
-description: Sync this fork (Chia-Network/cni-wallet-sdk) with upstream chia-wallet-sdk (xch-dev/chia-wallet-sdk) and bump the fork's version, ending in a "Merge upstream/main and bump version to X.Y.Z" PR. Use when the user asks to sync, merge or catch up with upstream, pull in upstream changes, or cut a new cni-wallet-sdk version, even if they don't say "sync".
+description: Sync this fork (Chia-Network/cni-wallet-sdk) with upstream chia-wallet-sdk (xch-dev/chia-wallet-sdk) and bump the fork's version, through a "Merge upstream/main and bump version to X.Y.Z" PR and, once it merges, the GitHub release that publishes the packages. Use when the user asks to sync, merge or catch up with upstream, pull in upstream changes, or cut a new cni-wallet-sdk version, even if they don't say "sync".
 ---
 
 # Sync with upstream
 
-This repo is a fork of chia-wallet-sdk that publishes the bindings as `cni-wallet-sdk` (npm) and `cni-wallet-sdk-wasm`. Every so often it catches up with upstream in one PR that merges `upstream/main` and bumps the fork's version by one minor version. PRs #53 to #63 are past examples: `gh pr view 63 -R Chia-Network/cni-wallet-sdk` shows the expected description.
+This repo is a fork of chia-wallet-sdk that publishes the bindings as `cni-wallet-sdk` (npm) and `cni-wallet-sdk-wasm`. Every so often it catches up with upstream in one PR that merges `upstream/main` and bumps the fork's version by one minor version. Once that PR merges, a GitHub release tagged with the new version publishes the packages. Every merge that bumped the version has been released, so a sync isn't finished until its release is out. PRs #53 to #65 are past examples: `gh pr view 63 -R Chia-Network/cni-wallet-sdk` shows the expected description.
 
 `$ARGUMENTS` may give a version (for example `0.44.0`) or a Jira ticket. With no version, bump the minor version (0.42.0 → 0.43.0).
 
@@ -120,4 +120,23 @@ Follow the layout of earlier sync PRs:
 
 If the PR's Socket or other checks fail on dependencies that came from upstream, say so in the PR rather than changing the dependencies.
 
-If the t3-code `link_pull_request` tool is available, link the PR. Report the PR URL, the version, and anything stashed or left for the user.
+If the t3-code `link_pull_request` tool is available, link the PR. Report the PR URL, the version, and anything stashed or left for the user. Also say that the release (step 7) is still to come.
+
+## 7. Release once the PR merges
+
+The sync isn't done until the new version is published. Pushing a tag runs `napi.yml`, `wasm.yml` and `rust.yml`, which publish `cni-wallet-sdk` to npm, publish `cni-wallet-sdk-wasm`, and run the Rust release job. Each sync release so far (0.35.0 to 0.43.0) is a GitHub release on `main` with GitHub's generated notes, made by hand within about a day of the merge.
+
+Publishing is public and can't really be taken back, so **ask the user before creating the release**, even if they asked for the sync. If the PR hasn't merged yet, say that the release still needs doing once it does, rather than dropping the step.
+
+When the user says to go ahead:
+
+```sh
+gh pr view <n> -R Chia-Network/cni-wallet-sdk --json state,mergeCommit --jq '.state, .mergeCommit.oid'   # must be MERGED
+git fetch origin && git log --oneline -1 origin/main                     # normally the sync's merge commit
+git show origin/main:napi/package.json | grep -m1 '"version"'           # must be <new>
+gh release create <new> -R Chia-Network/cni-wallet-sdk --target <merge commit sha> --title <new> --generate-notes
+```
+
+Point `--target` at the merge commit's full SHA rather than `main`, so the tag can't pick up a later commit. The tag and title are the bare version (`0.43.0`, no `v`).
+
+Then watch the three publish runs and report them: `gh run list -R Chia-Network/cni-wallet-sdk --branch <new>`. When they pass, check `npm view cni-wallet-sdk version` shows the new version. If a run fails, report it with its log (`gh run view <id> --log-failed`) instead of retrying or retagging on your own.
