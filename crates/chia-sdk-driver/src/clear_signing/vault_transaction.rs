@@ -18,9 +18,9 @@ use crate::{
     AssertedNotarizedPayment, AssertedPayment, ClawbackInfo, ClawbackPath, ClawbackV2,
     ClearSigningAsset, ControlledVaultReceiver, ControlledVaultRecovery, CustodyInfo, DriverError,
     DropCoin, Facts, Issuance, IssuanceKind, Layer, LinkedOffer, P2ConditionsOrSingletonInfo,
-    P2SingletonInfo, ParsedAsset, ParsedChild, ParsedSpend, RevealedCoinSpend, Reveals, Spend,
-    SpendContext, TransferType, VAULT_CONTROLLER_MESSAGE_COIN_ID, VaultLayers, VaultMessage,
-    VaultOutput, build_linked_offer, get_extra_delta_message, mips_puzzle_hash,
+    P2SingletonInfo, ParsedAsset, ParsedChild, ParsedSpend, RevealedCoinSpend, Reveals, STEP_COST,
+    Spend, SpendContext, TradeContext, TransferType, VAULT_CONTROLLER_MESSAGE_COIN_ID, VaultLayers,
+    VaultMessage, VaultOutput, build_linked_offer, get_extra_delta_message, mips_puzzle_hash,
     parse_asserted_requested_payments, parse_children, parse_delegated_spend, parse_run_cat_tail,
     parse_spend, parse_vault_controller_spend, parse_vault_delegated_spend,
     split_asserted_payments, vault_recovery_delegated_puzzle_hash,
@@ -457,7 +457,8 @@ pub fn parse_vault_transaction(
 /// - [`DriverError::WrongPartialOfferPuzzleHash`] or [`DriverError::WrongPartialOfferMaker`] for a revealed partial
 ///   offer whose terms don't match the coin, or whose maker isn't the vault, and [`DriverError::NestedPartialOffer`]
 ///   for a partial offer whose maker path is a revealed clawback or partial offer.
-/// - [`DriverError::UnsupportedAssertedOptionPayment`] for an asserted payment of an option contract.
+/// - [`DriverError::UnsupportedAssertedOptionPayment`] for an asserted payment of an option contract, and
+///   [`DriverError::UnsupportedAssertedMetadataSingletonPayment`] for one of a metadata singleton.
 /// - [`DriverError::InvalidVaultAmount`] if a vault isn't recreated with [`VAULT_AMOUNT`].
 /// - [`DriverError::MixedVaultMessageEnvelope`] or [`DriverError::VaultMessageEnvelopeChangesVault`] for a vault
 ///   message envelope that does something else.
@@ -469,6 +470,10 @@ pub fn parse_vault_transaction(
 /// - [`DriverError::UnboundP2ConditionsOrSingletonSpend`] for a
 ///   [`P2ConditionsOrSingleton`](crate::P2ConditionsOrSingleton) spend that isn't bound to the vault's message, if the
 ///   options don't allow it.
+/// - [`DriverError::CostBudgetExceeded`] if parsing uses more than the [`ClearSigningLimits`](crate::ClearSigningLimits)
+///   allow, whether for spends that are linked to the vault or not, or [`DriverError::FailedPuzzleUsedUpCostBudget`]
+///   if a puzzle in a revealed spend failed, which uses up the budget. The limits on the number and size of reveals are
+///   enforced by [`Reveals`] as they're revealed.
 ///
 /// # Example
 ///
@@ -542,12 +547,16 @@ pub fn parse_vault_transaction(
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn parse_vault_transaction_with_options(
-    reveals: Reveals,
+    mut reveals: Reveals,
     ctx: &mut SpendContext,
     launcher_id: Bytes32,
     delegated_spend: Spend,
     options: ClearSigningOptions,
 ) -> Result<VaultTransaction, DriverError> {
+    // The delegated spends weren't deserialized from bytes, so they can share nodes and stand for much larger trees.
+    // Walking them is charged to the budget before they're hashed or parsed.
+    reveals.charge_delegated_puzzles(ctx, delegated_spend.puzzle)?;
+
     let signed_delegated_puzzle_hash = tree_hash(ctx, delegated_spend.puzzle).into();
 
     // The vault being signed for can only be spent with a signature on its puzzle hash or coin id, so the revealed
@@ -784,6 +793,13 @@ fn parse_vault(
         // transaction from being parsed. The error is only returned if the spend is linked.
         let parsed_spend = match parse_spend(&mut reveals, ctx, &spend) {
             Ok(parsed_spend) => parsed_spend,
+            // Running out of budget isn't specific to the spend, so it's never ignored.
+            Err(
+                error @ (DriverError::CostBudgetExceeded
+                | DriverError::FailedPuzzleUsedUpCostBudget),
+            ) => {
+                return Err(error);
+            }
             Err(error) => {
                 parse_errors.insert(spend.coin.coin_id(), error);
                 continue;
@@ -1022,9 +1038,23 @@ fn parse_vault(
             && !unasserted.is_empty()
         {
             revisited_count = verified_spends.len();
+
+            // A chain of spends that each assert the next can take a round per link, and every round revisits every
+            // coin that isn't asserted yet, so the revisits are charged.
+            reveals
+                .budget_mut()
+                .charge(STEP_COST.saturating_mul(unasserted.len() as u64))?;
+
             stack.extend(unasserted.drain(..));
             continue;
         }
+
+        // A chain of push-throughs that each assert the next can take a round per link, and every round scans every
+        // revealed coin spend, so the scans are charged.
+        let scanned = reveals.coin_spends().count() as u64;
+        reveals
+            .budget_mut()
+            .charge(STEP_COST.saturating_mul(scanned))?;
 
         // The revealed coin spends are iterated in order rather than the parsed spends, which are unordered.
         let push_throughs: Vec<(Bytes32, ClawbackV2)> = reveals
@@ -1117,21 +1147,38 @@ fn parse_vault(
 
     let p2_puzzle_hash_set = p2_puzzle_hashes.iter().copied().collect();
     let reserved_fee = facts.reserved_fees().try_into()?;
+
+    // Every revealed notarized payment is hashed and matched against the asserted announcements, both here and when
+    // building the linked offer. The second pass is charged up front, whether or not there's a linked offer.
+    reveals.charge_requested_payments()?;
     let asserted_payments = parse_asserted_requested_payments(&reveals, &facts, ctx)?;
-    let split_payments = split_asserted_payments(
-        &asserted_payments,
-        &p2_puzzle_hash_set,
-        reveals.asset_info(),
-    );
+    let trade = TradeContext::new(&verified_spends, &issuances);
+
+    // What the transaction offers is part of its trade. The linked offer is a separate trade, so this is only added
+    // for the transaction itself. The children of a spend that isn't bound to its message may not be created, so they
+    // aren't offered. An NFT is offered by its own child, not by an even (XCH) output of its spend.
+    let mut offer_trade = trade.clone();
+
+    for child in bound_spends(&verified_spends).flat_map(|spend| &spend.children) {
+        if child.transfer_type == TransferType::Offered {
+            offer_trade.add_offered(&child.asset, child.asset.coin().amount);
+        }
+    }
+
+    let split_payments =
+        split_asserted_payments(&asserted_payments, &p2_puzzle_hash_set, &offer_trade);
     #[cfg(feature = "chip-0052")]
     super::partial_offer::check_created_partial_offers(&verified_spends, &p2_puzzle_hash_set)?;
 
+    reveals.charge_requested_payments()?;
     let linked_offer = build_linked_offer(
         &reveals,
         ctx,
         &verified_spends,
         launcher_id,
         &p2_puzzle_hash_set,
+        trade,
+        &asserted_payments,
     )?;
 
     // Hydrate ephemerally spent bulletin children.
@@ -1279,6 +1326,17 @@ fn verify_spend(
 
     if messages.is_empty() && custody.receives_message() {
         return Err(DriverError::MissingVaultMessage);
+    }
+
+    // A second RECEIVE_MESSAGE in the conditions could take the vault's message to this coin from
+    // another vault transaction (one that approves other conditions), and both would be confirmed
+    // with this one spend.
+    if custody.receives_message()
+        && conditions
+            .iter()
+            .any(|condition| matches!(condition, Condition::ReceiveMessage(_)))
+    {
+        return Err(DriverError::UnexpectedReceiveMessage);
     }
 
     let conditions_hash = if custody.receives_message() {
@@ -1467,20 +1525,13 @@ fn build_asset_flows(
 ) -> Vec<AssetFlow> {
     // The children of a spend that isn't bound to its message may not be created, so they aren't counted as outputs.
     // A verified spend of one of them is counted as an input instead.
-    let child_coin_ids: HashSet<Bytes32> = spends
-        .iter()
-        .filter(|spend| !spend.custody.is_unbound())
-        .flat_map(|spend| spend.children.iter())
-        .map(|child| child.asset.coin().coin_id())
-        .collect();
+    let child_coin_ids = child_coin_ids(spends);
     let spend_by_coin_id: HashMap<Bytes32, &VerifiedSpend> = spends
         .iter()
         .map(|spend| (spend.asset.coin().coin_id(), spend))
         .collect();
-    let xch_child_coin_ids: HashSet<Bytes32> = spends
-        .iter()
+    let xch_child_coin_ids: HashSet<Bytes32> = bound_spends(spends)
         .filter(|spend| matches!(spend.asset, ParsedAsset::Xch(_) | ParsedAsset::Bulletin(_)))
-        .filter(|spend| !spend.custody.is_unbound())
         .flat_map(|spend| spend.children.iter())
         .map(|child| child.asset.coin().coin_id())
         .collect();
@@ -1634,7 +1685,7 @@ fn asset_flow_key(asset: ClearSigningAsset) -> Option<Bytes32> {
     }
 }
 
-fn asset_from_parsed(asset: &ParsedAsset) -> ClearSigningAsset {
+pub(super) fn asset_from_parsed(asset: &ParsedAsset) -> ClearSigningAsset {
     match asset {
         ParsedAsset::Xch(_) | ParsedAsset::Bulletin(_) => ClearSigningAsset::Xch,
         ParsedAsset::Cat(cat) => ClearSigningAsset::Cat {
@@ -1669,6 +1720,23 @@ fn calculate_p2_puzzle_hashes(reveals: &Reveals, launcher_id: Bytes32) -> Vec<By
     p2_puzzle_hashes
 }
 
+/// The spends whose children are created if the transaction is confirmed. A spend that isn't bound to the vault's
+/// message (see [`CustodyInfo::is_unbound`]) is left out, since its fixed path could receive the message instead, and
+/// its children may not be created. They aren't counted as outputs, offered value, part of a linked offer, or the
+/// coins that remain at the end of the transaction, and a verified spend of one of them is an input.
+pub(super) fn bound_spends(spends: &[VerifiedSpend]) -> impl Iterator<Item = &VerifiedSpend> {
+    spends.iter().filter(|spend| !spend.custody.is_unbound())
+}
+
+/// The coin ids of the children of the [`bound_spends`]. A spend whose coin isn't one of them is an input of the
+/// transaction.
+pub(super) fn child_coin_ids(spends: &[VerifiedSpend]) -> HashSet<Bytes32> {
+    bound_spends(spends)
+        .flat_map(|spend| &spend.children)
+        .map(|child| child.asset.coin().coin_id())
+        .collect()
+}
+
 /// The children of the spends that aren't spent again by another spend in the list, which are the coins that remain
 /// at the end of the transaction (as far as the verified spends are concerned). The children of a spend that isn't
 /// bound to the vault's message (see [`CustodyInfo::is_unbound`]) are left out, since they may not be created.
@@ -1678,9 +1746,7 @@ pub fn iter_final_children(spends: &[VerifiedSpend]) -> impl Iterator<Item = &Pa
         .map(|spend| spend.asset.coin().coin_id())
         .collect();
 
-    spends
-        .iter()
-        .filter(|spend| !spend.custody.is_unbound())
+    bound_spends(spends)
         .flat_map(|spend| spend.children.iter())
         .filter(move |child| !spent_coin_ids.contains(&child.asset.coin().coin_id()))
 }

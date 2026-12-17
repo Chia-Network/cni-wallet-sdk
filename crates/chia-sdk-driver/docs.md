@@ -121,8 +121,9 @@ They are designed to be stored in a database, and provide helpers to parse a chi
 parent's coin spend (such as [`Cat::parse_children`]) and to spend the coin with an inner spend.
 
 - [`Cat`] is a fungible token, which can optionally be revocable by its issuer.
-- [`Did`], [`Nft`], [`OptionContract`], and [`Vault`] are [`Singleton`]s, which are created with
-  a [`Launcher`].
+- [`Did`], [`Nft`], [`OptionContract`], [`MetadataSingleton`], and [`Vault`] are [`Singleton`]s,
+  which are created with a [`Launcher`]. A [`MetadataSingleton`] has an NFT state layer but no
+  ownership layer, like NFT0 (v0) NFTs and the reference wallet's data layer stores.
 - A [`Vault`] is a singleton whose custody is a MIPS puzzle, made of members (such as keys) and
   restrictions (such as timelocks) combined with m-of-n logic. It's spent with a [`MipsSpend`].
 - [`Clawback`], [`ClawbackV2`], [`StreamedAsset`], and [`Bulletin`] are other kinds of coins.
@@ -158,6 +159,9 @@ an example.
 such as the coins it spends, the payments it makes and receives, and the offers it links, so that
 a wallet or hardware signer can show the effects of a transaction before it's signed. Information
 that can't be verified from the revealed spends is left out.
+
+Everything revealed comes from whoever built the transaction, so [`ClearSigningLimits`] bound how
+many spends can be revealed, how large they can be, and the total CLVM cost of parsing them.
 
 # Feature flags
 

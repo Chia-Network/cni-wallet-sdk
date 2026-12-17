@@ -14,6 +14,13 @@ let __napiLoadedBindingTarget = 'native'
 // this loader loaded from one that code outside it put in its place.
 let __napiRequiredNativeBinding = null
 const loadErrors = []
+const __napiStripBuildMetadata = (version) => {
+  if (typeof version !== 'string') {
+    return version
+  }
+  const plusIndex = version.indexOf('+')
+  return plusIndex > 0 ? version.slice(0, plusIndex) : version
+}
 
 const isMusl = () => {
   let musl = false
@@ -94,8 +101,8 @@ function requireNative() {
       try {
         const binding = require('cni-wallet-sdk-android-arm64')
         const bindingPackageVersion = require('cni-wallet-sdk-android-arm64/package.json').version
-        if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -110,8 +117,8 @@ function requireNative() {
       try {
         const binding = require('cni-wallet-sdk-android-arm-eabi')
         const bindingPackageVersion = require('cni-wallet-sdk-android-arm-eabi/package.json').version
-        if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -131,8 +138,8 @@ function requireNative() {
         try {
           const binding = require('cni-wallet-sdk-win32-x64-gnu')
           const bindingPackageVersion = require('cni-wallet-sdk-win32-x64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -147,8 +154,8 @@ function requireNative() {
         try {
           const binding = require('cni-wallet-sdk-win32-x64-msvc')
           const bindingPackageVersion = require('cni-wallet-sdk-win32-x64-msvc/package.json').version
-          if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -164,8 +171,8 @@ function requireNative() {
       try {
         const binding = require('cni-wallet-sdk-win32-ia32-msvc')
         const bindingPackageVersion = require('cni-wallet-sdk-win32-ia32-msvc/package.json').version
-        if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -180,8 +187,8 @@ function requireNative() {
       try {
         const binding = require('cni-wallet-sdk-win32-arm64-msvc')
         const bindingPackageVersion = require('cni-wallet-sdk-win32-arm64-msvc/package.json').version
-        if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -199,8 +206,8 @@ function requireNative() {
     try {
       const binding = require('cni-wallet-sdk-darwin-universal')
       const bindingPackageVersion = require('cni-wallet-sdk-darwin-universal/package.json').version
-      if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-        throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+      if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
       }
       return binding
     } catch (e) {
@@ -215,8 +222,8 @@ function requireNative() {
       try {
         const binding = require('cni-wallet-sdk-darwin-x64')
         const bindingPackageVersion = require('cni-wallet-sdk-darwin-x64/package.json').version
-        if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -231,8 +238,8 @@ function requireNative() {
       try {
         const binding = require('cni-wallet-sdk-darwin-arm64')
         const bindingPackageVersion = require('cni-wallet-sdk-darwin-arm64/package.json').version
-        if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -251,8 +258,8 @@ function requireNative() {
       try {
         const binding = require('cni-wallet-sdk-freebsd-x64')
         const bindingPackageVersion = require('cni-wallet-sdk-freebsd-x64/package.json').version
-        if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -267,8 +274,8 @@ function requireNative() {
       try {
         const binding = require('cni-wallet-sdk-freebsd-arm64')
         const bindingPackageVersion = require('cni-wallet-sdk-freebsd-arm64/package.json').version
-        if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -283,8 +290,8 @@ function requireNative() {
       try {
         const binding = require('cni-wallet-sdk-freebsd-ppc64')
         const bindingPackageVersion = require('cni-wallet-sdk-freebsd-ppc64/package.json').version
-        if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -304,8 +311,8 @@ function requireNative() {
         try {
           const binding = require('cni-wallet-sdk-linux-x64-musl')
           const bindingPackageVersion = require('cni-wallet-sdk-linux-x64-musl/package.json').version
-          if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -320,8 +327,8 @@ function requireNative() {
         try {
           const binding = require('cni-wallet-sdk-linux-x64-gnu')
           const bindingPackageVersion = require('cni-wallet-sdk-linux-x64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -338,8 +345,8 @@ function requireNative() {
         try {
           const binding = require('cni-wallet-sdk-linux-arm64-musl')
           const bindingPackageVersion = require('cni-wallet-sdk-linux-arm64-musl/package.json').version
-          if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -354,8 +361,8 @@ function requireNative() {
         try {
           const binding = require('cni-wallet-sdk-linux-arm64-gnu')
           const bindingPackageVersion = require('cni-wallet-sdk-linux-arm64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -372,8 +379,8 @@ function requireNative() {
         try {
           const binding = require('cni-wallet-sdk-linux-arm-musleabihf')
           const bindingPackageVersion = require('cni-wallet-sdk-linux-arm-musleabihf/package.json').version
-          if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -388,8 +395,8 @@ function requireNative() {
         try {
           const binding = require('cni-wallet-sdk-linux-arm-gnueabihf')
           const bindingPackageVersion = require('cni-wallet-sdk-linux-arm-gnueabihf/package.json').version
-          if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -406,8 +413,8 @@ function requireNative() {
         try {
           const binding = require('cni-wallet-sdk-linux-loong64-musl')
           const bindingPackageVersion = require('cni-wallet-sdk-linux-loong64-musl/package.json').version
-          if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -422,8 +429,8 @@ function requireNative() {
         try {
           const binding = require('cni-wallet-sdk-linux-loong64-gnu')
           const bindingPackageVersion = require('cni-wallet-sdk-linux-loong64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -440,8 +447,8 @@ function requireNative() {
         try {
           const binding = require('cni-wallet-sdk-linux-riscv64-musl')
           const bindingPackageVersion = require('cni-wallet-sdk-linux-riscv64-musl/package.json').version
-          if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -456,8 +463,8 @@ function requireNative() {
         try {
           const binding = require('cni-wallet-sdk-linux-riscv64-gnu')
           const bindingPackageVersion = require('cni-wallet-sdk-linux-riscv64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -473,8 +480,8 @@ function requireNative() {
       try {
         const binding = require('cni-wallet-sdk-linux-ppc64-gnu')
         const bindingPackageVersion = require('cni-wallet-sdk-linux-ppc64-gnu/package.json').version
-        if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -489,8 +496,8 @@ function requireNative() {
       try {
         const binding = require('cni-wallet-sdk-linux-s390x-gnu')
         const bindingPackageVersion = require('cni-wallet-sdk-linux-s390x-gnu/package.json').version
-        if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -509,8 +516,8 @@ function requireNative() {
       try {
         const binding = require('cni-wallet-sdk-openharmony-arm64')
         const bindingPackageVersion = require('cni-wallet-sdk-openharmony-arm64/package.json').version
-        if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -525,8 +532,8 @@ function requireNative() {
       try {
         const binding = require('cni-wallet-sdk-openharmony-x64')
         const bindingPackageVersion = require('cni-wallet-sdk-openharmony-x64/package.json').version
-        if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -541,8 +548,8 @@ function requireNative() {
       try {
         const binding = require('cni-wallet-sdk-openharmony-arm')
         const bindingPackageVersion = require('cni-wallet-sdk-openharmony-arm/package.json').version
-        if (bindingPackageVersion !== '0.43.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          throw new Error(`Native binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -683,8 +690,8 @@ if (!nativeBinding || forceWasi) {
       if (!candidateFailed) {
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('cni-wallet-sdk-wasm32-wasi/package.json').version
-          if (bindingPackageVersion !== '0.43.0') {
-            throw new Error(`WASI binding package version mismatch, expected 0.43.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.44.0') {
+            throw new Error(`WASI binding package version mismatch, expected 0.44.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
         wasiBinding = require('cni-wallet-sdk-wasm32-wasi')
@@ -924,6 +931,7 @@ module.exports.ClawbackInfo = nativeBinding.ClawbackInfo
 module.exports.ClawbackV2 = nativeBinding.ClawbackV2
 module.exports.ClearSigningAsset = nativeBinding.ClearSigningAsset
 module.exports.ClearSigningCat = nativeBinding.ClearSigningCat
+module.exports.ClearSigningLimits = nativeBinding.ClearSigningLimits
 module.exports.ClearSigningNft = nativeBinding.ClearSigningNft
 module.exports.ClearSigningOptions = nativeBinding.ClearSigningOptions
 module.exports.Clvm = nativeBinding.Clvm
@@ -944,6 +952,7 @@ module.exports.CreateCoin = nativeBinding.CreateCoin
 module.exports.CreateCoinAnnouncement = nativeBinding.CreateCoinAnnouncement
 module.exports.CreatedBulletin = nativeBinding.CreatedBulletin
 module.exports.CreatedDid = nativeBinding.CreatedDid
+module.exports.CreatedMetadataSingleton = nativeBinding.CreatedMetadataSingleton
 module.exports.CreatePuzzleAnnouncement = nativeBinding.CreatePuzzleAnnouncement
 module.exports.CuratedDatastoreFields = nativeBinding.CuratedDatastoreFields
 module.exports.CurriedProgram = nativeBinding.CurriedProgram
@@ -1019,6 +1028,9 @@ module.exports.MempoolItemsAdded = nativeBinding.MempoolItemsAdded
 module.exports.MempoolItemsRemoved = nativeBinding.MempoolItemsRemoved
 module.exports.MempoolMinFees = nativeBinding.MempoolMinFees
 module.exports.MerkleProof = nativeBinding.MerkleProof
+module.exports.MetadataSingleton = nativeBinding.MetadataSingleton
+module.exports.MetadataSingletonAssetInfo = nativeBinding.MetadataSingletonAssetInfo
+module.exports.MetadataSingletonInfo = nativeBinding.MetadataSingletonInfo
 module.exports.MetadataUpdate = nativeBinding.MetadataUpdate
 module.exports.MintedDatastore = nativeBinding.MintedDatastore
 module.exports.MintedNfts = nativeBinding.MintedNfts
@@ -1070,6 +1082,8 @@ module.exports.ParsedDidSpend = nativeBinding.ParsedDidSpend
 module.exports.ParsedFusionChild = nativeBinding.ParsedFusionChild
 module.exports.ParsedMember = nativeBinding.ParsedMember
 module.exports.ParsedMemos = nativeBinding.ParsedMemos
+module.exports.ParsedMetadataSingleton = nativeBinding.ParsedMetadataSingleton
+module.exports.ParsedMetadataSingletonInfo = nativeBinding.ParsedMetadataSingletonInfo
 module.exports.ParsedNft = nativeBinding.ParsedNft
 module.exports.ParsedNftInfo = nativeBinding.ParsedNftInfo
 module.exports.ParsedOption = nativeBinding.ParsedOption

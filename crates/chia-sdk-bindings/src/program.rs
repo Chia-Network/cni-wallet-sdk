@@ -8,7 +8,7 @@ use chia_puzzle_types::{
 };
 use chia_sdk_driver::{OptionMetadata, RewardDistributor as SdkRewardDistributor, SpendContext};
 use chia_sdk_types::puzzles::HandleNftMetadata;
-use chia_sdk_types::run_puzzle_with_cost;
+use chia_sdk_types::{consensus_flags, run_puzzle_with_flags};
 use chialisp::classic::clvm_tools::stages::run;
 use chialisp::classic::clvm_tools::stages::stage_0::TRunProgram;
 use chialisp::classic::clvm_tools::{
@@ -17,20 +17,36 @@ use chialisp::classic::clvm_tools::{
 use clvm_traits::{ClvmDecoder, ClvmEncoder, FromClvm};
 use clvm_utils::{TreeHash, tree_hash};
 use clvmr::{
-    NodePtr, SExp,
+    MEMPOOL_MODE, NodePtr, SExp,
     serde::{node_to_bytes, node_to_bytes_backrefs},
 };
 use num_bigint::BigInt;
 
 use crate::{
-    AsProgram, CurriedProgram, MipsMemo, NotarizedPayment, Output, Pair, Payment, Puzzle,
-    RewardDistributorLauncherSolutionInfo,
+    AsProgram, ConsensusConstants, CurriedProgram, MipsMemo, NotarizedPayment, Output, Pair,
+    Payment, Puzzle, RewardDistributorLauncherSolutionInfo,
 };
 
 #[derive(Clone)]
 pub struct Program(pub(crate) Arc<Mutex<SpendContext>>, pub(crate) NodePtr);
 
+pub(crate) fn check_context(
+    origin: &Arc<Mutex<SpendContext>>,
+    context: &Arc<Mutex<SpendContext>>,
+) -> Result<()> {
+    if !Arc::ptr_eq(origin, context) {
+        return Err(Error::Custom(
+            "Value belongs to a different CLVM context".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl Program {
+    pub(crate) fn check_context(&self, context: &Arc<Mutex<SpendContext>>) -> Result<()> {
+        check_context(&self.0, context)
+    }
+
     pub fn compile(&self) -> Result<Output> {
         let mut ctx = self.0.lock().unwrap();
 
@@ -60,10 +76,28 @@ impl Program {
         Ok(node_to_bytes_backrefs(&ctx, self.1)?.into())
     }
 
-    pub fn run(&self, solution: Self, max_cost: u64, mempool_mode: bool) -> Result<Output> {
+    /// Runs the program with a solution, using the rules consensus runs puzzles with on the
+    /// network described by `constants` at `height`, the previous transaction block height, plus
+    /// the mempool's stricter rules if `mempool_mode` is `true`. With no height, it uses the
+    /// latest rules short of hard fork 2, or the hard fork 2 rules if `constants` activates it at
+    /// height `0` (see `consensus_flags` in `chia-sdk-types`).
+    pub fn run(
+        &self,
+        solution: Self,
+        max_cost: u64,
+        mempool_mode: bool,
+        constants: ConsensusConstants,
+        height: Option<u32>,
+    ) -> Result<Output> {
+        let mut flags = consensus_flags(&constants.0, height).to_clvm_flags();
+
+        if mempool_mode {
+            flags |= MEMPOOL_MODE;
+        }
+
         let mut ctx = self.0.lock().unwrap();
 
-        let reduction = run_puzzle_with_cost(&mut ctx, self.1, solution.1, max_cost, mempool_mode)?;
+        let reduction = run_puzzle_with_flags(&mut ctx, self.1, solution.1, max_cost, flags)?;
 
         Ok(Output {
             value: Program(self.0.clone(), reduction.1),

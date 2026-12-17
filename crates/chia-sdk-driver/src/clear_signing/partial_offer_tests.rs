@@ -1021,6 +1021,14 @@ fn test_clear_signing_take_partial_offer(
         .sum();
     assert_eq!(received, 250);
 
+    // The action system claims the payout with the settlement coin's id as the nonce, which the partial offer coin's
+    // fill creates rather than the vault, so any transaction can assert the same payout and it isn't bound.
+    assert!(
+        tx.received_payments
+            .iter()
+            .all(|payment| !payment.nonce_bound)
+    );
+
     let paid: Vec<_> = tx
         .external_payments
         .iter()
@@ -1258,6 +1266,50 @@ fn test_clear_signing_partial_offer_order(
             }
         }
     }
+
+    Ok(())
+}
+
+/// The maker path's custody is parsed like any other, so its conditions are charged to the budget before they're
+/// parsed.
+#[test]
+fn test_clear_signing_partial_offer_maker_path_is_charged() -> Result<()> {
+    const AGG_SIGS: u64 = 10;
+
+    let mut ctx = SpendContext::new();
+
+    let public_key = chia_bls::SecretKey::from_seed(&[1; 32]).public_key();
+    let maker_conditions = (0..AGG_SIGS).fold(Conditions::new(), |conditions, _| {
+        conditions.agg_sig_unsafe(public_key, b"message".to_vec().into())
+    });
+    let maker_puzzle = ctx.alloc(&clvm_quote!(maker_conditions))?;
+    let maker_puzzle_hash: Bytes32 = ctx.tree_hash(maker_puzzle).into();
+
+    let info = terms(
+        PartialOfferAsset::Xch,
+        PartialOfferAsset::Xch,
+        maker_puzzle_hash,
+    );
+    let coin = Coin::new(Bytes32::new([3; 32]), info.puzzle_hash(), OFFERED);
+    let spend = PartialOffer::new(coin, None, info)
+        .claw_back_spend(&mut ctx, Spend::new(maker_puzzle, clvmr::NodePtr::NIL))?;
+
+    let mut reveals = Reveals::default();
+    reveals.reveal_partial_offer(info);
+
+    let before = reveals.budget_mut().remaining().unwrap();
+    let puzzle = crate::Puzzle::parse(&ctx, spend.puzzle);
+    parse_spend(
+        &mut reveals,
+        &mut ctx,
+        &RevealedCoinSpend {
+            coin,
+            puzzle,
+            solution: spend.solution,
+        },
+    )?;
+    let charged = before - reveals.budget_mut().remaining().unwrap();
+    assert!(charged >= AGG_SIGS * crate::cost_budget::AGG_SIG_COST);
 
     Ok(())
 }
