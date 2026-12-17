@@ -15,13 +15,15 @@ This repo is a fork of chia-wallet-sdk that publishes the bindings as `cni-walle
 git remote -v
 ```
 
-`origin` must be `git@github.com:Chia-Network/cni-wallet-sdk.git` and `upstream` must be chia-wallet-sdk. Upstream's canonical home is `xch-dev/chia-wallet-sdk` (`Chia-Network/chia-wallet-sdk` redirects there). If `upstream` is missing, add it:
+`origin` must point to `Chia-Network/cni-wallet-sdk` over SSH or HTTPS and `upstream` must be chia-wallet-sdk. Upstream's canonical home is `xch-dev/chia-wallet-sdk` (`Chia-Network/chia-wallet-sdk` redirects there). If `upstream` is missing, add it:
 
 ```sh
 git remote add upstream git@github.com:xch-dev/chia-wallet-sdk.git
 ```
 
 Pass `-R Chia-Network/cni-wallet-sdk` to every `gh` command. The repo has no gh default, and `gh` can otherwise pick the upstream repo.
+
+If resuming a sync after its PR was opened, go straight to step 7 with that PR number and version.
 
 If the working tree has changes, don't throw them away and don't carry them onto the sync branch. Stash only those paths (`git stash push -m "<why>" -- <paths>`) and tell the user at the end.
 
@@ -128,15 +130,33 @@ The sync isn't done until the new version is published. Pushing a tag runs `napi
 
 Publishing is public and can't really be taken back, so **ask the user before creating the release**, even if they asked for the sync. If the PR hasn't merged yet, say that the release still needs doing once it does, rather than dropping the step.
 
-When the user says to go ahead:
+When the user says to go ahead, run `gh pr view <n> -R Chia-Network/cni-wallet-sdk --json state,baseRefName,mergeCommit`. Stop unless the PR is `MERGED` into `main`. Set `$sha` to its full `mergeCommit.oid`. Set `$version` to the bare version from the sync PR (e.g. `0.43.0`, no `v`).
 
 ```sh
-gh pr view <n> -R Chia-Network/cni-wallet-sdk --json state,mergeCommit --jq '.state, .mergeCommit.oid'   # must be MERGED
-git fetch origin && git log --oneline -1 origin/main                     # normally the sync's merge commit
-git show origin/main:napi/package.json | grep -m1 '"version"'           # must be <new>
-gh release create <new> -R Chia-Network/cni-wallet-sdk --target <merge commit sha> --title <new> --generate-notes
+git fetch origin main && git merge-base --is-ancestor "$sha" origin/main
+git grep -E '^  "version":' "$sha" -- napi/package.json 'napi/npm/*/package.json'
+git show "${sha}:wasm/Cargo.toml" | grep '^version ='
 ```
 
-Point `--target` at the merge commit's full SHA rather than `main`, so the tag can't pick up a later commit. The tag and title are the bare version (`0.43.0`, no `v`).
+Stop if the ancestry check fails or any version is missing or differs from `$version`. Expect the Node package, all six platform packages and the WASM crate. Check the merge commit even if `main` has advanced.
 
-Then watch the three publish runs and report them: `gh run list -R Chia-Network/cni-wallet-sdk --branch <new>`. When they pass, check `npm view cni-wallet-sdk version` shows the new version. If a run fails, report it with its log (`gh run view <id> --log-failed`) instead of retrying or retagging on your own.
+```sh
+git ls-remote origin "refs/tags/$version" "refs/tags/$version^{}"
+gh release view "$version" -R Chia-Network/cni-wallet-sdk
+```
+
+Only proceed if the tag lookup succeeds with no matches and GitHub confirms the release is absent. On lookup errors, stop. If either exists, report its state and check the runs and packages below without creating or moving a tag. If the tag resolves to a different commit (use the peeled `^{}` line for annotated tags), stop and flag the mismatch. An existing tag overrides `--target`.
+
+```sh
+gh release create "$version" -R Chia-Network/cni-wallet-sdk --target "$sha" --title "$version" --generate-notes
+```
+
+Repeat the `git ls-remote` check and stop if the remote tag is missing or resolves to a different commit. Watch the Node.js, WASM and Rust tag pushes and verify both npm packages at that exact version:
+
+```sh
+gh run list -R Chia-Network/cni-wallet-sdk --branch "$version" --event push --commit "$sha"
+npm view "cni-wallet-sdk@$version" version
+npm view "cni-wallet-sdk-wasm@$version" version
+```
+
+Report the release URL, all three run results and both package versions. Treat missing runs or packages as incomplete. For failures include the relevant output from `gh run view <id> -R Chia-Network/cni-wallet-sdk --log-failed`. Don't retry publishing or retag on your own.
