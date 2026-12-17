@@ -79,6 +79,14 @@ pub enum DriverError {
     )]
     InvalidFusion,
 
+    /// The NFT state layer allows only one odd output (including a melt) and one update.
+    #[error("conflicting metadata singleton outputs or metadata updates")]
+    ConflictingMetadataSingletonConditions,
+
+    /// The singleton puzzle requires an odd eve amount.
+    #[error("the metadata singleton has an amount of {0}, but it must be odd")]
+    InvalidMetadataSingletonAmount(u64),
+
     /// A fusion is launched or parsed with an even singleton amount, which the singleton puzzle
     /// would never allow to be spent.
     #[error("the fusion singleton has an amount of {0}, but it must be odd")]
@@ -292,7 +300,7 @@ pub enum DriverError {
     #[error("two settlement coins with the same puzzle hash make the same notarized payment")]
     DuplicateSettlementPayment,
 
-    /// A send or melt action for a singleton has an amount other than the singleton's amount.
+    /// A singleton action changes its total amount or creates multiple odd children.
     #[error("the amount does not match the amount of the singleton")]
     SingletonAmountMismatch,
 
@@ -362,8 +370,9 @@ pub enum DriverError {
     #[error("error when decoding address: {0}")]
     Decode(#[from] chia_sdk_utils::Bech32Error),
 
-    /// A requested payment in an offer isn't XCH, a CAT, an NFT, or an option contract with the
-    /// settlement payments puzzle as its p2 puzzle.
+    /// A requested payment in an offer isn't XCH, a CAT, an NFT, an option contract, or a
+    /// [`MetadataSingleton`](crate::MetadataSingleton) with the settlement payments puzzle as its p2
+    /// puzzle.
     #[error("requested payment is for an unsupported asset")]
     UnsupportedRequestedAsset,
 
@@ -372,13 +381,13 @@ pub enum DriverError {
     #[error("incompatible asset info")]
     IncompatibleAssetInfo,
 
-    /// A requested CAT, NFT, or option contract has no entry in the
+    /// A requested CAT or singleton has no entry in the
     /// [`AssetInfo`](crate::AssetInfo), so its settlement puzzle hash or royalty can't be
     /// calculated.
     #[error("missing required singleton asset info")]
     MissingAssetInfo,
 
-    /// Offers being combined both offer the same coin, NFT, or option contract.
+    /// Offers being combined both offer the same coin or singleton.
     #[error("conflicting inputs in offers")]
     ConflictingOfferInputs,
 
@@ -593,6 +602,12 @@ pub enum DriverError {
     #[error("asserted requested payment is for an option contract, which can't be clear signed")]
     UnsupportedAssertedOptionPayment,
 
+    /// When clear signing, the transaction asserts a requested payment of a
+    /// [`MetadataSingleton`](crate::MetadataSingleton) (such as an NFT0 or data layer store),
+    /// which can't be reported as a clear signing asset.
+    #[error("asserted requested payment is for a metadata singleton, which can't be clear signed")]
+    UnsupportedAssertedMetadataSingletonPayment,
+
     /// A coin spend requires a message from the vault, but none was sent to it.
     #[error("missing message for linked custody puzzle")]
     MissingVaultMessage,
@@ -602,10 +617,22 @@ pub enum DriverError {
     #[error("multiple vault messages matched the same custody slot")]
     DuplicateVaultMessage,
 
+    /// The conditions of a spend authorized by a vault message receive another message. The extra
+    /// one could receive the vault's message to the same coin from a second vault transaction (one
+    /// that approves other conditions), letting one spend satisfy both.
+    #[error("conditions of a spend authorized by a vault message receive another message")]
+    UnexpectedReceiveMessage,
+
     /// An offer pre-split coin is linked to a different vault launcher id than the vault being
     /// clear signed.
     #[error("wrong linked offer launcher id")]
     WrongLinkedOfferLauncherId,
+
+    /// The fixed conditions of an offer pre-split coin, which anyone can spend the coin with, do
+    /// something other than create settlement coins: they create a coin at another puzzle hash (or
+    /// an XCH coin from an NFT), or melt the coin or run a TAIL.
+    #[error("offer pre-split fixed conditions may only create settlement coins")]
+    InvalidOfferPreSplitConditions,
 
     /// A p2 conditions or singleton spend doesn't assert its own coin id, so the spend path could
     /// be swapped without invalidating the vault's message.
@@ -625,6 +652,31 @@ pub enum DriverError {
         "p2 conditions or singleton spend is not bound to the vault's message, since its fixed path wasn't revealed as the fixed puzzle member version"
     )]
     UnboundP2ConditionsOrSingletonSpend,
+
+    /// Parsing untrusted spends for clear signing used more than the cost budget, which is
+    /// [`ClearSigningLimits::max_cost`](crate::ClearSigningLimits::max_cost). It's shared by every puzzle that's run
+    /// while parsing them, and by walking values that may stand for large trees.
+    #[error("the cost budget for parsing untrusted spends was exceeded")]
+    CostBudgetExceeded,
+
+    /// A puzzle that was run while parsing untrusted spends for clear signing failed, which used up the cost budget,
+    /// since its cost isn't known, and something else was then run or walked. This happens even if the spend that
+    /// failed isn't linked to the vault, and raising the budget doesn't help: the failing spend makes the transaction
+    /// invalid.
+    #[error(
+        "a puzzle in a revealed spend failed, which used up the cost budget for parsing untrusted spends"
+    )]
+    FailedPuzzleUsedUpCostBudget,
+
+    /// More coin spends or controlled vaults were revealed for clear signing than
+    /// [`ClearSigningLimits::max_reveals`](crate::ClearSigningLimits::max_reveals) allows.
+    #[error("too many spends were revealed for clear signing")]
+    TooManyReveals,
+
+    /// The puzzle reveals and solutions of the coin spends revealed for clear signing are larger in total than
+    /// [`ClearSigningLimits::max_reveal_bytes`](crate::ClearSigningLimits::max_reveal_bytes) allows.
+    #[error("the spends revealed for clear signing are too large")]
+    RevealsTooLarge,
 
     /// A stream payment time is before the last payment time, or the stream has already ended.
     #[error("stream payment time is before the last payment time, or the stream has already ended")]
